@@ -99,7 +99,8 @@ function makeRes() {
   assert(!/if\s+intent\.pi_uid/.test(source), 'malformed if syntax removed');
   assert(!/if\s*\(p_pi_uid:/.test(source), 'malformed ownership condition removed');
   assert(!/p_pi_uid:\s*clean\(piUser\.uid\)/.test(source), 'Sandbox UID is not passed as canonical RPC identity');
-  assert(source.includes('testnet_pi_uid: clean(piUser.uid) || null'), 'Sandbox UID retained separately in payment metadata');
+  assert(source.includes('testnet_pi_uid: testnetPiUid'), 'verified Sandbox UID is retained separately in payment metadata');
+  assert(source.includes('clean(ownerIdentity.testnet_pi_uid) !== sandboxPiUid'), 'canonical ALBUKHR UID remains linked to the verified Sandbox UID');
   assert(source.includes('if (intent.status === "created") {\n      throw new Error("STAKE_INTENT_PAYMENT_NOT_ARMED");'), 'unarmed intents are rejected');
   console.log(`SMOKE_OK routes=${routes.size} rpc_calls=${calls.length} canonical_sandbox_identity_separation=PASS`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
