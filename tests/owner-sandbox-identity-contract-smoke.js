@@ -1,48 +1,57 @@
 'use strict';
 
-// Read-only source-contract smoke test. Run from test-albukhr-api after patching.
-// It does not instantiate Pi SDK, call Pi API, connect to Supabase, or submit payment.
-
+// Read-only source-contract smoke test. It does not call Pi API,
+// Supabase or submit a payment.
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 
-const routerPath = path.join(__dirname, '..', 'testnet-liquidity-payment-router.js');
-const source = fs.readFileSync(routerPath, 'utf8');
+const source = fs.readFileSync(
+  path.join(__dirname, '..', 'testnet-liquidity-payment-router.js'),
+  'utf8'
+);
 
 function has(label, pattern) {
-  assert.match(source, pattern, `Missing Testnet Owner identity guard: ${label}`);
+  assert.match(source, pattern, 'Missing Testnet Owner identity contract: ' + label);
 }
 
-has('Testnet session includes optional Sandbox UID', /select\([\s\S]{0,120}testnet_pi_uid[\s\S]{0,100}expires_at/);
-has('Pi Sandbox UID is still obtained from the verified Pi identity', /const piUser = await getPiUser\(bearer\(req\)\)/);
-has(
-  'canonical UID is derived from the Testnet session',
-  /const\s+(?:canonicalPiUid|gatewayPiUid)\s*=\s*clean\(session\.pi_uid\)/
-);
-has(
-  'canonical user row is resolved by the session-derived UID',
-  /\.from\("users"\)[\s\S]{0,220}\.eq\("pi_uid",\s*(?:canonicalPiUid|gatewayPiUid)\)/
-);
-has('Sandbox UID must be linked before payment', /OWNER_SANDBOX_IDENTITY_NOT_LINKED/);
-has(
-  'verified Sandbox UID must match the user mapping',
-  /clean\((?:identity|ownerIdentity)\.testnet_pi_uid\)\s*!==\s*sandboxPiUid/
-);
-has('canonical Owner-session comparison is preserved', /function assertSessionIsProjectOwner\(session, owner\)[\s\S]{0,250}sessionPiUid !== ownerPiUid/);
-has('payment DTO is compared against the Owner Sandbox mapping', /function assertPaymentIsProjectOwnerPayment\(payment, owner\)[\s\S]{0,320}owner\?\.testnet_pi_uid/);
-has('Pi payment DTO user UID remains independently verified', /function validatePaymentUser\(payment, piUser\)[\s\S]{0,240}paymentUid !== verifiedUid/);
-has('verified Owner profile remains a separate payment gate', /assertOwnerIdentityVerified\(project\)/);
-has('global Treasury recipient check remains', /assertPaymentRecipientIsGlobalTreasury\(/);
+has('Testnet session supports distinct Sandbox UID',
+  /select\([\s\S]{0,140}pi_uid,testnet_pi_uid[\s\S]{0,160}network,expires_at/);
+has('Pi Sandbox UID comes from the verified Pi API identity',
+  /const piUser = await getPiUser\(bearer\(req\)\)/);
+has('canonical UID comes from the Testnet session',
+  /const gatewayPiUid = clean\(session\.pi_uid\)/);
+has('canonical user record is resolved from the users table',
+  /\.from\("users"\)[\s\S]{0,220}\.eq\("pi_uid", gatewayPiUid\)/);
+has('Sandbox UID must be linked to the canonical identity',
+  /clean\(ownerIdentity\.testnet_pi_uid\) !== sandboxPiUid/);
+has('actual project owner is bound to the Testnet users row',
+  /async function assertOwnerIdentityBound\(project\)[\s\S]{0,500}\.from\("users"\)[\s\S]{0,200}\.eq\("id", ownerUserId\)/);
+assert(!source.includes('.from("project_owner_profiles")'),
+  'a separate owner profile verification row is not a second liquidity payment gate');
+assert(!source.includes('assertOwnerIdentityVerified'),
+  'legacy profile-verification helper must be absent');
+has('canonical project owner session check remains',
+  /function assertSessionIsProjectOwner\(session, owner\)[\s\S]{0,250}sessionPiUid !== ownerPiUid/);
+has('payment payer is checked against bound Sandbox UID',
+  /function assertPaymentIsProjectOwnerPayment\(payment, owner\)[\s\S]{0,320}owner\?\.testnet_pi_uid/);
+has('Pi payment DTO payer remains independently verified',
+  /function validatePaymentUser\(payment, piUser\)[\s\S]{0,240}paymentUid !== verifiedUid/);
+has('global Treasury recipient validation remains',
+  /function assertPaymentRecipientIsGlobalTreasury\(/);
+has('Testnet payment metadata validation remains',
+  /clean\(metadata\.network\)\.toLowerCase\(\)[\s\S]{0,80}network !== NETWORK/);
+has('verified transaction completion remains authoritative',
+  /function isVerifiedCompletedPayment\([\s\S]{0,350}paymentDeveloperCompleted\(payment\)[\s\S]{0,180}transactionVerified\(payment\)/);
 
 console.log(JSON.stringify({
-  structural_checks: 11,
+  structural_checks: 13,
   canonical_owner_identity_preserved: true,
-  sandbox_identity_verified_separately: true,
-  payment_dto_uid_binding_present: true,
-  owner_profile_gate_present: true,
-  treasury_recipient_gate_present: true,
-  network_calls_made: false,
-  payments_submitted: false,
+  Testnet_Sandbox_identity_binding_preserved: true,
+  project_owner_profiles_secondary_gate_removed: true,
+  Pi_payer_and_Treasury_checks_preserved: true,
+  Pi_transaction_verification_preserved: true,
+  network_calls: false,
+  database_writes: false,
   result: 'PASS'
 }, null, 2));
