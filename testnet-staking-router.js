@@ -1946,7 +1946,7 @@ router.post("/admin/policy/review", async (req, res) => {
   
   // Read-only project offer check. Client-provided identity is only a lookup;
   // all authorization and policy reads are revalidated by the database RPC.
-    router.post("/offers", async (req, res) => {
+  router.post("/offers", async (req, res) => {
     try {
       await getTestnetSession(req);
 
@@ -1959,7 +1959,6 @@ router.post("/admin/policy/review", async (req, res) => {
 
       const [
         termsResult,
-        controlsResult,
         coverageResult,
         globalPolicyResult
       ] = await Promise.all([
@@ -1971,17 +1970,6 @@ router.post("/admin/policy/review", async (req, res) => {
           .eq("active", true)
           .order("duration_days", { ascending: true }),
 
-        supabase
-          .from("project_staking_risk_controls")
-          .select(
-            "staking_enabled,approval_status,minimum_liquidity," +
-            "max_reward_rate,max_active_principal,capital_reserve_percent," +
-            "maximum_deployment_percent,reward_reserve_coverage_percent"
-          )
-          .eq("project_id", project.id)
-          .eq("network", NETWORK)
-          .maybeSingle(),
-
         supabase.rpc("get_testnet_staking_coverage", {
           p_project_id: project.id
         }),
@@ -1989,10 +1977,10 @@ router.post("/admin/policy/review", async (req, res) => {
         supabase
           .from("testnet_global_treasury_policy")
           .select(
-            "active,staking_policy_active,minimum_project_liquidity," +
-            "staking_minimum_stake_amount," +
-            "staking_reward_reserve_coverage_percent," +
-            "staking_universal_risk_policy"
+            "active,staking_policy_active,minimum_project_liquidity,treasury_wallet," +
+            "staking_minimum_stake_amount,staking_reward_reserve_coverage_percent," +
+            "staking_universal_risk_policy,allowed_duration_days," +
+            "staking_reward_rates_by_duration"
           )
           .eq("singleton_id", 1)
           .eq("network", NETWORK)
@@ -2001,221 +1989,174 @@ router.post("/admin/policy/review", async (req, res) => {
 
       if (
         termsResult.error ||
-        controlsResult.error ||
         coverageResult.error ||
         globalPolicyResult.error
       ) {
         throw new Error("STAKING_OFFERS_READ_FAILED");
       }
 
-      const control = controlsResult.data;
-      const coverage = Array.isArray(coverageResult.data)
-        ? coverageResult.data[0]
-        : coverageResult.data;
-
       const globalPolicy = globalPolicyResult.data;
+      const coverage = Array.isArray(coverageResult.data)
+        ? coverageResult.data[0] || null
+        : coverageResult.data || null;
 
       if (!globalPolicy) {
         throw new Error("STAKING_OFFERS_READ_FAILED");
       }
 
-      const universalRiskPolicy =
+      const numberOrNull = (value) => {
+        if (value === null || value === undefined || value === "") {
+          return null;
+        }
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : null;
+      };
+
+      const riskPolicy =
         globalPolicy.staking_universal_risk_policy &&
         typeof globalPolicy.staking_universal_risk_policy === "object" &&
         !Array.isArray(globalPolicy.staking_universal_risk_policy)
           ? globalPolicy.staking_universal_risk_policy
           : null;
 
-      const riskReserve = numeric(
-        universalRiskPolicy &&
-        universalRiskPolicy.capital_reserve_percent
+      const capitalReservePercent = numberOrNull(
+        riskPolicy && riskPolicy.capital_reserve_percent
+      );
+      const maximumDeploymentPercent = numberOrNull(
+        riskPolicy && riskPolicy.maximum_deployment_percent
+      );
+      const maxActivePrincipal = numberOrNull(
+        riskPolicy && riskPolicy.max_active_principal
       );
 
-      const riskDeployment = numeric(
-        universalRiskPolicy &&
-        universalRiskPolicy.maximum_deployment_percent
+      const minimumProjectLiquidity = numberOrNull(
+        globalPolicy.minimum_project_liquidity
+      );
+      const minimumStake = numberOrNull(
+        globalPolicy.staking_minimum_stake_amount
+      );
+      const rewardCoveragePercent = numberOrNull(
+        globalPolicy.staking_reward_reserve_coverage_percent
       );
 
-      const riskPrincipal = numeric(
-        universalRiskPolicy &&
-        universalRiskPolicy.max_active_principal
-      );
+      const rewardCaps =
+        globalPolicy.staking_reward_rates_by_duration &&
+        typeof globalPolicy.staking_reward_rates_by_duration === "object" &&
+        !Array.isArray(globalPolicy.staking_reward_rates_by_duration)
+          ? globalPolicy.staking_reward_rates_by_duration
+          : {};
+
+      const allowedDurations = Array.isArray(globalPolicy.allowed_duration_days)
+        ? globalPolicy.allowed_duration_days
+            .map(Number)
+            .filter((days) => Number.isInteger(days) && days > 0)
+        : [];
 
       const universalRiskReady =
-        riskReserve === 50 &&
-        riskDeployment === 25 &&
-        riskPrincipal === 100 &&
-        numeric(globalPolicy.minimum_project_liquidity) === 100 &&
-        numeric(globalPolicy.staking_minimum_stake_amount) === 10 &&
-        numeric(globalPolicy.staking_reward_reserve_coverage_percent) === 100;
+        capitalReservePercent !== null &&
+        capitalReservePercent >= 0 &&
+        capitalReservePercent <= 100 &&
+        maximumDeploymentPercent !== null &&
+        maximumDeploymentPercent >= 0 &&
+        maximumDeploymentPercent <= 100 &&
+        capitalReservePercent + maximumDeploymentPercent <= 100 &&
+        minimumProjectLiquidity !== null &&
+        minimumProjectLiquidity > 0 &&
+        minimumStake !== null &&
+        minimumStake > 0 &&
+        rewardCoveragePercent !== null &&
+        rewardCoveragePercent >= 100;
 
-      const controlRiskReady =
-        !!control &&
-        numeric(control.capital_reserve_percent) === 50 &&
-        numeric(control.maximum_deployment_percent) === 25 &&
-        numeric(control.max_active_principal) === 100 &&
-        numeric(control.minimum_liquidity) >= 100 &&
-        numeric(control.reward_reserve_coverage_percent) === 100;
+      const rewardCapsReady =
+        allowedDurations.length > 0 &&
+        allowedDurations.every((days) => {
+          const cap = numberOrNull(rewardCaps[String(days)]);
+          return cap !== null && cap > 0 && cap <= 1;
+        });
 
       const treasuryReady =
         clean(treasury.status).toLowerCase() === "active" &&
-        numeric(treasury.verified_liquidity) !== null &&
-        numeric(treasury.required_liquidity) !== null &&
-        numeric(treasury.verified_liquidity) >=
-          numeric(treasury.required_liquidity);
+        numberOrNull(treasury.verified_liquidity) !== null &&
+        numberOrNull(treasury.required_liquidity) !== null &&
+        clean(treasury.treasury_wallet) === clean(globalPolicy.treasury_wallet) &&
+        clean(globalPolicy.treasury_wallet) === clean(piTestnetAppWallet) &&
+        numberOrNull(treasury.required_liquidity) >= minimumProjectLiquidity &&
+        numberOrNull(treasury.verified_liquidity) >=
+          numberOrNull(treasury.required_liquidity);
 
-      const policyReady =
-        !!control &&
-        control.staking_enabled === true &&
-        control.approval_status === "approved";
-
-            /*
-       * Calculate the remaining principal capacity using the same
-       * deployment and principal limits enforced by the database trigger.
-       *
-       * Never display Stake as Ready when the database would reject
-       * even the smallest currently eligible offer.
-       */
-      const controlReservePercent = control
-        ? numeric(control.capital_reserve_percent)
-        : null;
-
-      const controlDeploymentPercent = control
-        ? numeric(control.maximum_deployment_percent)
-        : null;
-
-      const controlMaxPrincipal = control
-        ? numeric(control.max_active_principal)
-        : null;
-
-      const controlMaxRewardRate = control
-        ? numeric(control.max_reward_rate)
-        : null;
-
-      const totalTrackedAssets = coverage
-        ? numeric(coverage.total_tracked_assets)
-        : null;
-
-      const outstandingPrincipal = coverage
-        ? numeric(coverage.outstanding_principal)
-        : null;
-
-      const capacityInputsReady = [
-        riskReserve,
-        riskDeployment,
-        riskPrincipal,
-        controlReservePercent,
-        controlDeploymentPercent,
-        controlMaxPrincipal,
-        totalTrackedAssets,
-        outstandingPrincipal
-      ].every(function (value) {
-        return value !== null && Number.isFinite(value);
-      });
-
-      const effectiveReservePercent = capacityInputsReady
-        ? Math.max(riskReserve, controlReservePercent)
-        : 0;
-
-      const effectiveDeploymentPercent = capacityInputsReady
-        ? Math.min(
-            riskDeployment,
-            controlDeploymentPercent,
-            100 - effectiveReservePercent
-          )
-        : 0;
-
-      const effectiveMaxPrincipal = capacityInputsReady
-        ? Math.min(riskPrincipal, controlMaxPrincipal)
-        : 0;
-
-      const deploymentLimit = capacityInputsReady
-        ? Math.trunc(
-            (
-              totalTrackedAssets *
-              effectiveDeploymentPercent /
-              100
-            ) * 1e7
-          ) / 1e7
-        : 0;
-
-      const remainingPrincipalCapacity = capacityInputsReady
-        ? Math.max(
-            0,
-            Math.min(
-              effectiveMaxPrincipal,
-              deploymentLimit
-            ) - outstandingPrincipal
-          )
-        : 0;
-
-      /*
-       * Only count active offer terms that also satisfy the approved
-       * maximum reward rate.
-       */
-      const minimumEligibleOfferStake =
-        (termsResult.data || []).reduce(function (minimum, term) {
-          const minStake = numeric(term.min_stake);
-          const rewardRate = numeric(term.reward_rate);
-
-          if (
-            minStake !== null &&
-            minStake > 0 &&
-            rewardRate !== null &&
-            rewardRate > 0 &&
-            controlMaxRewardRate !== null &&
-            rewardRate <= controlMaxRewardRate
-          ) {
-            return Math.min(minimum, minStake);
-          }
-
-          return minimum;
-        }, Infinity);
-
-      const hasEligibleOffer =
-        Number.isFinite(minimumEligibleOfferStake);
-
-      const capacityFitsMinimumOffer =
-        capacityInputsReady &&
-        hasEligibleOffer &&
-        remainingPrincipalCapacity + 1e-9 >=
-          minimumEligibleOfferStake;
-
-      const baseCanStake =
-        globalPolicy.active === true &&
-        globalPolicy.staking_policy_active === true &&
-        universalRiskReady &&
-        controlRiskReady &&
-        policyReady &&
-        treasuryReady &&
+      const coverageReady =
         !!coverage &&
         coverage.staking_eligible === true;
 
-      const canStake =
-        baseCanStake &&
-        capacityFitsMinimumOffer;
+      const terms = (termsResult.data || []).map((term) => {
+        const durationDays = Number(term.duration_days);
+        const minStake = numberOrNull(term.min_stake);
+        const rewardRate = numberOrNull(term.reward_rate);
+        const durationAllowed = allowedDurations.includes(durationDays);
+        const durationRewardCap = numberOrNull(
+          rewardCaps[String(durationDays)]
+        );
 
-      const terms = (termsResult.data || []).map(function (term) {
-        const minStake = numeric(term.min_stake);
-        const rewardRate = numeric(term.reward_rate);
+        const termValid =
+          durationAllowed &&
+          minStake !== null &&
+          minStake >= minimumStake &&
+          rewardRate !== null &&
+          rewardRate > 0 &&
+          durationRewardCap !== null &&
+          durationRewardCap > 0 &&
+          durationRewardCap <= 1 &&
+          rewardRate <= durationRewardCap;
 
         return {
-          duration_days: Number(term.duration_days),
-          min_stake: Number(term.min_stake),
-          reward_rate: Number(term.reward_rate),
-          reward_percent: Number(term.reward_rate) * 100,
-
-          available:
-            canStake &&
-            minStake !== null &&
-            minStake > 0 &&
-            minStake <= remainingPrincipalCapacity + 1e-9 &&
-            rewardRate !== null &&
-            rewardRate > 0 &&
-            controlMaxRewardRate !== null &&
-            rewardRate <= controlMaxRewardRate
+          duration_days: durationDays,
+          min_stake: minStake,
+          reward_rate: rewardRate,
+          reward_percent:
+            rewardRate === null ? null : rewardRate * 100,
+          available: termValid
         };
       });
+
+      const hasEligibleOffer = terms.some((term) => term.available === true);
+
+      /*
+       * Keep this read model aligned with the live database functions:
+       * active offer + global Testnet policy + verified Treasury target +
+       * get_testnet_staking_coverage() are the investor admission gates.
+       *
+       * max_active_principal and maximum_deployment_percent are not an
+       * additional total-principal admission ceiling here. The DB intent
+       * guard calculates each proposed obligation and checks that all
+       * existing and new liabilities remain fully asset-backed.
+       */
+      const globalStakingEnabled =
+        globalPolicy.active === true &&
+        globalPolicy.staking_policy_active === true;
+
+      const canStake =
+        globalStakingEnabled &&
+        universalRiskReady &&
+        rewardCapsReady &&
+        treasuryReady &&
+        coverageReady &&
+        hasEligibleOffer;
+
+      const reason = canStake
+        ? null
+        : !globalPolicy.active
+          ? "GLOBAL_TREASURY_POLICY_INACTIVE"
+          : !globalPolicy.staking_policy_active
+            ? "GLOBAL_STAKING_POLICY_INACTIVE"
+            : !universalRiskReady
+              ? "GLOBAL_UNIVERSAL_RISK_POLICY_NOT_CONFIGURED"
+              : !rewardCapsReady
+                ? "GLOBAL_STAKING_REWARD_LIMIT_INVALID"
+                : !treasuryReady
+                  ? "PROJECT_LIQUIDITY_REQUIREMENT_NOT_MET"
+                  : !coverageReady
+                    ? "STAKING_LIQUIDITY_COVERAGE_NOT_ELIGIBLE"
+                    : "STAKING_OFFER_NOT_CONFIGURED";
 
       return res.json({
         success: true,
@@ -2226,48 +2167,35 @@ router.post("/admin/policy/review", async (req, res) => {
           name: project.name
         },
         can_stake: canStake,
-        reason: canStake
-  ? null
-  : (
-      baseCanStake && hasEligibleOffer
-        ? "TESTNET_STAKING_DEPLOYMENT_CAPACITY_INSUFFICIENT"
-        : "STAKING_POLICY_OR_UNIVERSAL_RISK_OR_LIQUIDITY_NOT_READY"
-    ),
-      terms,
-                coverage: coverage
+        reason,
+        terms: terms.map((term) => ({
+          ...term,
+          available: canStake && term.available
+        })),
+        coverage: coverage
           ? {
               verified_liquidity_contributed:
                 Number(coverage.verified_liquidity_contributed || 0),
-
               liquidity_buffer:
                 Number(coverage.liquidity_buffer || 0),
-
               capital_reserve_balance:
                 Number(coverage.capital_reserve_balance || 0),
-
               project_operating_balance:
                 Number(coverage.project_operating_balance || 0),
-
               reward_reserve_balance:
                 Number(coverage.reward_reserve_balance || 0),
-
               total_tracked_assets:
                 Number(coverage.total_tracked_assets || 0),
-
-              remaining_new_principal_capacity:
-                Number(remainingPrincipalCapacity),
-
-              deployment_limit:
-                Number(deploymentLimit),
-
+              outstanding_principal:
+                Number(coverage.outstanding_principal || 0),
+              outstanding_rewards:
+                Number(coverage.outstanding_rewards || 0),
               total_liability:
                 Number(coverage.total_liability || 0),
-
               coverage_ratio:
                 coverage.coverage_ratio == null
                   ? null
                   : Number(coverage.coverage_ratio),
-
               staking_eligible:
                 coverage.staking_eligible === true
             }
@@ -2285,538 +2213,394 @@ router.post("/admin/policy/review", async (req, res) => {
   });
 
   router.post("/owner/offers", async (req, res) => {
-  try {
-    const session = await getTestnetSession(req);
-    const owned = await getOwnedProject(
-      req.body && req.body.projectId,
-      req.body && req.body.projectCode,
-      session
-    );
-    const project = owned.project;
+    try {
+      const session = await getTestnetSession(req);
+      const owned = await getOwnedProject(
+        req.body && req.body.projectId,
+        req.body && req.body.projectCode,
+        session
+      );
+      const project = owned.project;
 
-    // Read all configuration inputs from Testnet only.
-    const [
-      termsResult,
-      controlResult,
-      treasuryResult,
-      globalPolicyResult,
-      coverageResult
-    ] = await Promise.all([
-      supabase
-        .from("project_staking_terms")
-        .select("duration_days,min_stake,reward_rate,active")
-        .eq("project_code", project.project_code)
-        .eq("network", NETWORK)
-        .order("duration_days", { ascending: true }),
+      const [
+        termsResult,
+        treasuryResult,
+        globalPolicyResult,
+        coverageResult
+      ] = await Promise.all([
+        supabase
+          .from("project_staking_terms")
+          .select("duration_days,min_stake,reward_rate,active")
+          .eq("project_code", project.project_code)
+          .eq("network", NETWORK)
+          .order("duration_days", { ascending: true }),
 
-      supabase
-        .from("project_staking_risk_controls")
-        .select(
-          "staking_enabled,approval_status,minimum_liquidity," +
-          "max_reward_rate,capital_reserve_percent," +
-          "maximum_deployment_percent,max_active_principal," +
-          "reward_reserve_coverage_percent"
-        )
-        .eq("project_id", project.id)
-        .eq("network", NETWORK)
-        .maybeSingle(),
+        supabase
+          .from("project_treasury")
+          .select(
+            "project_id,network,treasury_wallet,required_liquidity," +
+            "verified_liquidity,status"
+          )
+          .eq("project_id", project.id)
+          .eq("network", NETWORK)
+          .maybeSingle(),
 
-      supabase
-        .from("project_treasury")
-        .select(
-          "project_id,network,treasury_wallet,required_liquidity," +
-          "verified_liquidity,status"
-        )
-        .eq("project_id", project.id)
-        .eq("network", NETWORK)
-        .maybeSingle(),
+        supabase
+          .from("testnet_global_treasury_policy")
+          .select(
+            "active,minimum_project_liquidity,treasury_wallet,allowed_duration_days," +
+            "staking_policy_active,staking_minimum_stake_amount," +
+            "staking_reward_rates_by_duration,staking_universal_risk_policy," +
+            "staking_reward_reserve_coverage_percent"
+          )
+          .eq("singleton_id", 1)
+          .eq("network", NETWORK)
+          .maybeSingle(),
 
-      supabase
-        .from("testnet_global_treasury_policy")
-        .select(
-          "active,minimum_project_liquidity,allowed_duration_days," +
-          "staking_policy_active,staking_minimum_stake_amount," +
-                    "staking_reward_rates_by_duration,staking_universal_risk_policy," +
-          "staking_reward_reserve_coverage_percent"
-        )
-        .eq("singleton_id", 1)
-        .eq("network", NETWORK)
-        .maybeSingle(),
+        supabase.rpc("get_testnet_staking_coverage", {
+          p_project_id: project.id
+        })
+      ]);
 
-      supabase.rpc("get_testnet_staking_coverage", {
-        p_project_id: project.id
-      })
-    ]);
-
-    if (
-      termsResult.error ||
-      controlResult.error ||
-      treasuryResult.error ||
-      globalPolicyResult.error ||
-      coverageResult.error
-    ) {
-      throw new Error("STAKING_OFFERS_READ_FAILED");
-    }
-
-    const control = controlResult.data || null;
-    const treasury = treasuryResult.data || null;
-    const globalPolicy = globalPolicyResult.data;
-
-    const coverage = Array.isArray(coverageResult.data)
-      ? coverageResult.data[0] || null
-      : coverageResult.data || null;
-
-    if (!globalPolicy) {
-      throw new Error("STAKING_OFFERS_READ_FAILED");
-    }
-
-    const numberOrNull = (value) => {
-      if (value === null || value === undefined || value === "") {
-        return null;
+      if (
+        termsResult.error ||
+        treasuryResult.error ||
+        globalPolicyResult.error ||
+        coverageResult.error
+      ) {
+        throw new Error("STAKING_OFFERS_READ_FAILED");
       }
 
-      const parsed = Number(value);
-      return Number.isFinite(parsed) ? parsed : null;
-    };
+      const treasury = treasuryResult.data || null;
+      const globalPolicy = globalPolicyResult.data;
+      const coverage = Array.isArray(coverageResult.data)
+        ? coverageResult.data[0] || null
+        : coverageResult.data || null;
 
-    const sameNumber = (left, right) =>
-      left !== null &&
-      right !== null &&
-      Math.abs(left - right) < 0.0000001;
+      if (!globalPolicy) {
+        throw new Error("STAKING_OFFERS_READ_FAILED");
+      }
 
-    const minimumProjectLiquidity = numberOrNull(
-      globalPolicy.minimum_project_liquidity
-    );
+      const numberOrNull = (value) => {
+        if (value === null || value === undefined || value === "") {
+          return null;
+        }
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : null;
+      };
 
-    const minimumStake = numberOrNull(
-      globalPolicy.staking_minimum_stake_amount
-    );
+      const minimumProjectLiquidity = numberOrNull(
+        globalPolicy.minimum_project_liquidity
+      );
+      const minimumStake = numberOrNull(
+        globalPolicy.staking_minimum_stake_amount
+      );
+      const rewardCoveragePercent = numberOrNull(
+        globalPolicy.staking_reward_reserve_coverage_percent
+      );
 
-    const rewardCoveragePercent = numberOrNull(
-      globalPolicy.staking_reward_reserve_coverage_percent
-    );
+      const requiredLiquidity = numberOrNull(
+        treasury && treasury.required_liquidity
+      );
+      const verifiedLiquidity = numberOrNull(
+        treasury && treasury.verified_liquidity
+      );
 
-    const requiredLiquidity = numberOrNull(
-      treasury && treasury.required_liquidity
-    );
+      const rewardCaps =
+        globalPolicy.staking_reward_rates_by_duration &&
+        typeof globalPolicy.staking_reward_rates_by_duration === "object" &&
+        !Array.isArray(globalPolicy.staking_reward_rates_by_duration)
+          ? globalPolicy.staking_reward_rates_by_duration
+          : {};
 
-    const verifiedLiquidity = numberOrNull(
-      treasury && treasury.verified_liquidity
-    );
+      const universalRiskPolicy =
+        globalPolicy.staking_universal_risk_policy &&
+        typeof globalPolicy.staking_universal_risk_policy === "object" &&
+        !Array.isArray(globalPolicy.staking_universal_risk_policy)
+          ? globalPolicy.staking_universal_risk_policy
+          : null;
 
-    const rewardCaps =
-      globalPolicy.staking_reward_rates_by_duration &&
-      typeof globalPolicy.staking_reward_rates_by_duration === "object" &&
-      !Array.isArray(globalPolicy.staking_reward_rates_by_duration)
-        ? globalPolicy.staking_reward_rates_by_duration
-        : {};
+      const capitalReservePercent = numberOrNull(
+        universalRiskPolicy && universalRiskPolicy.capital_reserve_percent
+      );
+      const maximumDeploymentPercent = numberOrNull(
+        universalRiskPolicy && universalRiskPolicy.maximum_deployment_percent
+      );
+      const maxActivePrincipal = numberOrNull(
+        universalRiskPolicy && universalRiskPolicy.max_active_principal
+      );
 
-        const universalRiskPolicy =
-      globalPolicy.staking_universal_risk_policy &&
-      typeof globalPolicy.staking_universal_risk_policy === "object" &&
-      !Array.isArray(globalPolicy.staking_universal_risk_policy)
-        ? globalPolicy.staking_universal_risk_policy
-        : null;
-
-    const allowedDurations = Array.isArray(
-      globalPolicy.allowed_duration_days
-    )
-      ? Array.from(
-          new Set(
+      const allowedDurations = Array.isArray(
+        globalPolicy.allowed_duration_days
+      )
+        ? Array.from(new Set(
             globalPolicy.allowed_duration_days
               .map(Number)
-              .filter(
-                (days) => Number.isInteger(days) && days > 0
-              )
-          )
-        ).sort((a, b) => a - b)
-      : [];
+              .filter((days) => Number.isInteger(days) && days > 0)
+          )).sort((a, b) => a - b)
+        : [];
 
-    const rewardCapValues = Object.keys(rewardCaps)
-      .map((duration) => numberOrNull(rewardCaps[duration]))
-      .filter(
-        (rate) => rate !== null && rate > 0 && rate <= 1
+      const rewardCapsReady =
+        allowedDurations.length > 0 &&
+        allowedDurations.every((days) => {
+          const cap = numberOrNull(rewardCaps[String(days)]);
+          return cap !== null && cap > 0 && cap <= 1;
+        });
+
+      const globalPolicyReady =
+        minimumProjectLiquidity !== null &&
+        minimumProjectLiquidity > 0 &&
+        minimumStake !== null &&
+        minimumStake > 0 &&
+        rewardCoveragePercent !== null &&
+        rewardCoveragePercent >= 100 &&
+        capitalReservePercent !== null &&
+        capitalReservePercent >= 0 &&
+        capitalReservePercent <= 100 &&
+        maximumDeploymentPercent !== null &&
+        maximumDeploymentPercent >= 0 &&
+        maximumDeploymentPercent <= 100 &&
+        capitalReservePercent + maximumDeploymentPercent <= 100;
+
+      const treasuryReady =
+        !!treasury &&
+        clean(treasury.network) === NETWORK &&
+        clean(treasury.status).toLowerCase() === "active" &&
+        !!clean(treasury.treasury_wallet) &&
+        clean(treasury.treasury_wallet) === clean(piTestnetAppWallet) &&
+        clean(globalPolicy.treasury_wallet) === clean(treasury.treasury_wallet) &&
+        requiredLiquidity !== null &&
+        requiredLiquidity >= minimumProjectLiquidity;
+
+      const targetMinimum =
+        treasuryReady
+          ? Math.max(requiredLiquidity, minimumProjectLiquidity)
+          : null;
+
+      const targetMet =
+        treasuryReady &&
+        verifiedLiquidity !== null &&
+        targetMinimum !== null &&
+        verifiedLiquidity >= targetMinimum;
+
+      /*
+       * The live update_testnet_project_staking_offer() RPC authorizes the
+       * actual bound Testnet project owner and validates only the global
+       * duration/reward policy and active Treasury configuration.
+       *
+       * A local project_staking_risk_controls row or its approval_status
+       * is intentionally not used as a second owner-offer admission gate.
+       * Offers can be configured during the global pause; investors remain
+       * blocked until global policy, liquidity and coverage checks pass.
+       */
+      // The owner-offer RPC requires the global minimums, an allowed
+      // duration/reward cap and a configured active Treasury. It does not
+      // require a reviewed local risk-control row or the global staking
+      // switch to be ON; owners can prepare offers during a global pause.
+      const canConfigure =
+        minimumProjectLiquidity !== null &&
+        minimumProjectLiquidity > 0 &&
+        minimumStake !== null &&
+        minimumStake > 0 &&
+        rewardCapsReady &&
+        treasuryReady;
+
+      const existingTerms = new Map(
+        (termsResult.data || []).map((term) => [
+          Number(term.duration_days),
+          term
+        ])
       );
 
-    const globalMaximumRewardRate = rewardCapValues.length
-      ? Math.max.apply(null, rewardCapValues)
-      : null;
+      const terms = allowedDurations.map((durationDays) => {
+        const saved = existingTerms.get(durationDays) || null;
+        const globalDurationCap = numberOrNull(
+          rewardCaps[String(durationDays)]
+        );
+        const savedRewardRate = saved
+          ? numberOrNull(saved.reward_rate)
+          : null;
 
-    const rewardCapsReady =
-      allowedDurations.length > 0 &&
-      allowedDurations.every((days) => {
-        const cap = numberOrNull(rewardCaps[String(days)]);
-        return cap !== null && cap > 0 && cap <= 1;
+        const savedActive =
+          !!saved &&
+          saved.active === true &&
+          savedRewardRate !== null &&
+          savedRewardRate > 0 &&
+          savedRewardRate <= globalDurationCap;
+
+        return {
+          duration_days: durationDays,
+          min_stake: minimumStake,
+          reward_rate: savedActive ? savedRewardRate : 0,
+          reward_percent: savedActive ? savedRewardRate * 100 : 0,
+          max_reward_rate: globalDurationCap,
+          max_reward_percent:
+            globalDurationCap === null ? 0 : globalDurationCap * 100,
+          active: savedActive
+        };
       });
 
-        const riskCapitalReserve = numberOrNull(
-      universalRiskPolicy && universalRiskPolicy.capital_reserve_percent
-    );
+      const globalStakingEnabled =
+        globalPolicy.active === true &&
+        globalPolicy.staking_policy_active === true;
 
-    const riskMaximumDeployment = numberOrNull(
-      universalRiskPolicy && universalRiskPolicy.maximum_deployment_percent
-    );
+      const coverageReady =
+        !!coverage &&
+        coverage.staking_eligible === true;
 
-    const riskMaximumPrincipal = numberOrNull(
-      universalRiskPolicy && universalRiskPolicy.max_active_principal
-    );
+      const hasEligibleOffer =
+        terms.some((term) => term.active === true);
 
-    // These are the globally approved Testnet risk limits.
-    // The database validator independently enforces the same exact values.
-        const universalRiskPolicyReady =
-      riskCapitalReserve === 50 &&
-      riskMaximumDeployment === 25 &&
-      riskMaximumPrincipal === 100 &&
-      minimumProjectLiquidity === 100 &&
-      minimumStake === 10 &&
-      rewardCoveragePercent === 100;
-    
-    const treasuryReady =
-      !!treasury &&
-      clean(treasury.status).toLowerCase() === "active" &&
-      !!clean(treasury.treasury_wallet) &&
-      clean(treasury.treasury_wallet) === clean(piTestnetAppWallet) &&
-      requiredLiquidity !== null &&
-      minimumProjectLiquidity !== null &&
-      requiredLiquidity >= minimumProjectLiquidity;
+      const canStake =
+        globalPolicyReady &&
+        canConfigure &&
+        globalStakingEnabled &&
+        targetMet &&
+        coverageReady &&
+        hasEligibleOffer;
 
-    const controlMaximumRewardRate = numberOrNull(
-      control && control.max_reward_rate
-    );
+      let lockedReason = null;
 
-    const controlMinimumLiquidity = numberOrNull(
-      control && control.minimum_liquidity
-    );
+      if (!globalPolicyReady) {
+        lockedReason = "GLOBAL_UNIVERSAL_RISK_POLICY_NOT_CONFIGURED";
+      } else if (!treasuryReady) {
+        lockedReason = "PROJECT_TREASURY_OR_TARGET_NOT_CONFIGURED";
+      } else if (!rewardCapsReady) {
+        lockedReason = "GLOBAL_STAKING_REWARD_LIMIT_INVALID";
+      } else if (globalPolicy.active !== true) {
+        lockedReason = "GLOBAL_TREASURY_POLICY_INACTIVE";
+      } else if (globalPolicy.staking_policy_active !== true) {
+        lockedReason = "GLOBAL_STAKING_POLICY_INACTIVE";
+      } else if (!targetMet) {
+        lockedReason = "PROJECT_LIQUIDITY_REQUIREMENT_NOT_MET";
+      } else if (!coverageReady) {
+        lockedReason = "LIQUIDITY_COVERAGE_NOT_READY";
+      } else if (!hasEligibleOffer) {
+        lockedReason = "STAKING_OFFER_NOT_CONFIGURED";
+      }
 
-    const controlCapitalReserve = numberOrNull(
-      control && control.capital_reserve_percent
-    );
+      const totalTrackedAssets = numberOrNull(
+        coverage && coverage.total_tracked_assets
+      ) || 0;
+      const totalLiability = numberOrNull(
+        coverage && coverage.total_liability
+      ) || 0;
+      const outstandingPrincipal = numberOrNull(
+        coverage && coverage.outstanding_principal
+      ) || 0;
 
-    const controlMaximumDeployment = numberOrNull(
-      control && control.maximum_deployment_percent
-    );
+      return res.json({
+        success: true,
+        network: NETWORK,
 
-    const controlMaximumPrincipal = numberOrNull(
-      control && control.max_active_principal
-    );
+        project: {
+          id: project.id,
+          project_code: project.project_code,
+          name: project.name
+        },
 
-    const controlRewardCoverage = numberOrNull(
-      control && control.reward_reserve_coverage_percent
-    );
+        can_configure: canConfigure,
+        can_stake: canStake,
 
-    const expectedMinimumLiquidity =
-      requiredLiquidity !== null &&
-      minimumProjectLiquidity !== null
-        ? Math.max(
-            requiredLiquidity,
-            minimumProjectLiquidity
+        policy: {
+          staking_policy_active:
+            globalPolicy.staking_policy_active === true,
+
+          // Kept for the existing UI response contract. Local project
+          // risk-control approval is no longer an offer admission gate.
+          staking_enabled: globalStakingEnabled,
+          approval_status: "not_required",
+
+          minimum_liquidity: targetMinimum,
+          max_reward_rate: rewardCapsReady
+            ? Math.max.apply(
+                null,
+                allowedDurations.map((days) =>
+                  numberOrNull(rewardCaps[String(days)])
+                )
+              )
+            : null,
+
+          max_reward_percent: rewardCapsReady
+            ? Math.max.apply(
+                null,
+                allowedDurations.map((days) =>
+                  numberOrNull(rewardCaps[String(days)]) * 100
+                )
+              )
+            : null,
+
+          capital_reserve_percent: capitalReservePercent,
+          maximum_deployment_percent: maximumDeploymentPercent,
+          max_active_principal: maxActivePrincipal,
+          reward_reserve_coverage_percent: rewardCoveragePercent
+        },
+
+        terms,
+
+        preview: {
+          minimum_stake: minimumStake,
+          required_liquidity: requiredLiquidity,
+          verified_liquidity: verifiedLiquidity,
+          target_met: targetMet,
+
+          available_reward_liquidity:
+            numberOrNull(
+              coverage && coverage.owner_liquidity_available
+            ) || 0,
+
+          outstanding_principal: outstandingPrincipal,
+          max_active_principal: maxActivePrincipal,
+          capital_reserve_percent: capitalReservePercent,
+          maximum_deployment_percent: maximumDeploymentPercent,
+
+          total_tracked_assets: totalTrackedAssets,
+          total_liability: totalLiability,
+          remaining_asset_capacity: Math.max(
+            0,
+            totalTrackedAssets - totalLiability
           )
-        : null;
+        },
 
-    // Super Admin approval is required before owner offer setup.
-    // Global activation and project staking_enabled remain
-    // separate investor-staking controls.
-    const riskControlsMatchCurrentPolicy =
-      !!control &&
-            control.approval_status === "approved" &&
-      universalRiskPolicyReady &&
-      treasuryReady &&
-      globalMaximumRewardRate !== null &&
-      sameNumber(
-        controlMinimumLiquidity,
-        expectedMinimumLiquidity
-      ) &&
-      sameNumber(
-        controlCapitalReserve,
-        riskCapitalReserve
-      ) &&
-      sameNumber(
-        controlMaximumDeployment,
-        riskMaximumDeployment
-      ) &&
-      sameNumber(
-        controlMaximumPrincipal,
-        riskMaximumPrincipal
-      ) &&
-      sameNumber(
-        controlMaximumRewardRate,
-        globalMaximumRewardRate
-      ) &&
-      sameNumber(
-        controlRewardCoverage,
-        rewardCoveragePercent
+        coverage: coverage
+          ? {
+              verified_liquidity_contributed:
+                Number(coverage.verified_liquidity_contributed || 0),
+              owner_liquidity_available:
+                Number(coverage.owner_liquidity_available || 0),
+              capital_reserve_balance:
+                Number(coverage.capital_reserve_balance || 0),
+              project_operating_balance:
+                Number(coverage.project_operating_balance || 0),
+              reward_reserve_balance:
+                Number(coverage.reward_reserve_balance || 0),
+              total_tracked_assets: totalTrackedAssets,
+              outstanding_principal: outstandingPrincipal,
+              outstanding_rewards:
+                Number(coverage.outstanding_rewards || 0),
+              total_liability: totalLiability,
+              surplus: Number(coverage.surplus || 0),
+              coverage_ratio:
+                coverage.coverage_ratio == null
+                  ? null
+                  : Number(coverage.coverage_ratio),
+              staking_eligible:
+                coverage.staking_eligible === true
+            }
+          : null,
+
+        locked_reason: lockedReason
+      });
+
+    } catch (error) {
+      console.error(
+        "[TESTNET STAKING OWNER OFFERS]",
+        clean(error && error.message)
       );
 
-    const canConfigure =
-      riskControlsMatchCurrentPolicy &&
-      minimumStake !== null &&
-      minimumStake > 0 &&
-      rewardCapsReady;
-
-    const targetMinimum =
-      expectedMinimumLiquidity !== null
-        ? Math.max(
-            expectedMinimumLiquidity,
-            controlMinimumLiquidity || 0
-          )
-        : null;
-
-    const targetMet =
-      treasuryReady &&
-      verifiedLiquidity !== null &&
-      targetMinimum !== null &&
-      verifiedLiquidity >= targetMinimum;
-
-    // Use the same reserve, deployment and principal
-    // limits enforced by the database staking engine.
-        const effectiveCapitalReserve =
-      universalRiskPolicyReady && controlCapitalReserve !== null
-        ? Math.max(riskCapitalReserve, controlCapitalReserve)
-        : null;
-
-    const effectiveMaximumDeployment =
-      universalRiskPolicyReady && controlMaximumDeployment !== null
-        ? Math.min(riskMaximumDeployment, controlMaximumDeployment)
-        : null;
-
-    const effectiveMaximumPrincipal =
-      universalRiskPolicyReady && controlMaximumPrincipal !== null
-        ? Math.min(riskMaximumPrincipal, controlMaximumPrincipal)
-        : null;
-
-    const existingTerms = new Map(
-      (termsResult.data || []).map((term) => [
-        Number(term.duration_days),
-        term
-      ])
-    );
-
-    const terms = allowedDurations.map((durationDays) => {
-      const saved = existingTerms.get(durationDays) || null;
-
-      const globalDurationCap = numberOrNull(
-        rewardCaps[String(durationDays)]
-      );
-
-      const effectiveRewardCap =
-        globalDurationCap !== null &&
-        controlMaximumRewardRate !== null
-          ? Math.min(
-              globalDurationCap,
-              controlMaximumRewardRate
-            )
-          : globalDurationCap;
-
-      const savedRewardRate = saved
-        ? numberOrNull(saved.reward_rate)
-        : null;
-
-      return {
-        duration_days: durationDays,
-
-        min_stake: minimumStake,
-
-        reward_rate:
-          savedRewardRate !== null &&
-          saved &&
-          saved.active === true
-            ? savedRewardRate
-            : 0,
-
-        reward_percent:
-          savedRewardRate !== null &&
-          saved &&
-          saved.active === true
-            ? savedRewardRate * 100
-            : 0,
-
-        max_reward_rate: effectiveRewardCap,
-
-        max_reward_percent:
-          effectiveRewardCap === null
-            ? 0
-            : effectiveRewardCap * 100,
-
-        active: !!saved && saved.active === true
-      };
-    });
-
-        const policyReadyForStaking =
-      globalPolicy.active === true &&
-      globalPolicy.staking_policy_active === true &&
-      !!control &&
-      control.staking_enabled === true &&
-      control.approval_status === "approved";
-
-    const coverageReady =
-      !!coverage &&
-      coverage.staking_eligible === true;
-
-    const canStake =
-      canConfigure &&
-      policyReadyForStaking &&
-      targetMet &&
-      coverageReady;
-
-    let lockedReason = null;
-
-    if (!control) {
-      lockedReason = "STAKING_POLICY_NOT_PROVISIONED";
-    } else if (control.approval_status !== "approved") {
-      lockedReason = "STAKING_POLICY_NOT_APPROVED";
-        } else if (!universalRiskPolicyReady) {
-      lockedReason = "GLOBAL_UNIVERSAL_RISK_POLICY_NOT_CONFIGURED";
-    } else if (!treasuryReady) {
-      lockedReason = "PROJECT_TREASURY_OR_TARGET_NOT_CONFIGURED";
-    } else if (!riskControlsMatchCurrentPolicy) {
-      lockedReason = "STAKING_POLICY_CONFIGURATION_MISMATCH";
-    } else if (
-      !rewardCapsReady ||
-      minimumStake === null ||
-      minimumStake <= 0
-    ) {
-      lockedReason = "GLOBAL_STAKING_REWARD_LIMIT_INVALID";
-    } else if (!globalPolicy.staking_policy_active) {
-      lockedReason = "GLOBAL_STAKING_POLICY_INACTIVE";
-    } else if (control.staking_enabled !== true) {
-      lockedReason = "PROJECT_STAKING_NOT_ENABLED";
-    } else if (!targetMet) {
-      lockedReason = "PROJECT_LIQUIDITY_REQUIREMENT_NOT_MET";
-    } else if (!coverageReady) {
-      lockedReason = "LIQUIDITY_COVERAGE_NOT_READY";
+      return apiError(res, error);
     }
-
-    return res.json({
-      success: true,
-      network: NETWORK,
-
-            project: {
-        id: project.id,
-        project_code: project.project_code,
-        name: project.name
-      },
-
-      can_configure: canConfigure,
-      can_stake: canStake,
-
-      policy: {
-        staking_policy_active:
-          globalPolicy.staking_policy_active === true,
-
-        staking_enabled:
-          !!control && control.staking_enabled === true,
-
-        approval_status:
-          control
-            ? control.approval_status
-            : "not_provisioned",
-
-        minimum_liquidity: controlMinimumLiquidity,
-
-        max_reward_rate: controlMaximumRewardRate,
-
-        max_reward_percent:
-          controlMaximumRewardRate === null
-            ? null
-            : controlMaximumRewardRate * 100,
-
-        capital_reserve_percent: controlCapitalReserve,
-
-        maximum_deployment_percent: controlMaximumDeployment,
-
-        max_active_principal: controlMaximumPrincipal,
-
-        reward_reserve_coverage_percent: controlRewardCoverage
-      },
-
-      terms: terms,
-
-      preview: {
-        minimum_stake: minimumStake,
-
-        required_liquidity: requiredLiquidity,
-
-        verified_liquidity: verifiedLiquidity,
-
-        target_met: targetMet,
-
-        // This is the same available owner-liquidity balance
-        // checked by create_testnet_stake_intent().
-        available_reward_liquidity:
-          numberOrNull(
-            coverage && coverage.owner_liquidity_available
-          ) || 0,
-
-        outstanding_principal:
-          numberOrNull(
-            coverage && coverage.outstanding_principal
-          ) || 0,
-
-        max_active_principal:
-          effectiveMaximumPrincipal || 0,
-
-        capital_reserve_percent:
-          effectiveCapitalReserve || 0,
-
-                maximum_deployment_percent:
-          effectiveMaximumDeployment || 0
-      },
-
-      coverage: coverage
-        
-        ? {
-            verified_liquidity_contributed:
-              Number(coverage.verified_liquidity_contributed || 0),
-
-            owner_liquidity_available:
-              Number(coverage.owner_liquidity_available || 0),
-
-            capital_reserve_balance:
-              Number(coverage.capital_reserve_balance || 0),
-
-            project_operating_balance:
-              Number(coverage.project_operating_balance || 0),
-
-            reward_reserve_balance:
-              Number(coverage.reward_reserve_balance || 0),
-
-            total_tracked_assets:
-              Number(coverage.total_tracked_assets || 0),
-
-            outstanding_principal:
-              Number(coverage.outstanding_principal || 0),
-
-            outstanding_rewards:
-              Number(coverage.outstanding_rewards || 0),
-
-            total_liability:
-              Number(coverage.total_liability || 0),
-
-            surplus:
-              Number(coverage.surplus || 0),
-
-            coverage_ratio:
-              coverage.coverage_ratio == null
-                ? null
-                : Number(coverage.coverage_ratio),
-
-            staking_eligible:
-              coverage.staking_eligible === true
-          }
-        : null,
-
-      locked_reason: lockedReason
-    });
-
-  } catch (error) {
-    console.error(
-      "[TESTNET STAKING OWNER OFFERS]",
-      clean(error && error.message)
-    );
-
-    return apiError(res, error);
-  }
-});
+  });
 
   router.post("/owner/offer-settings", async (req, res) => {
     try {
