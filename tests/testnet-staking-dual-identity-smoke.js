@@ -72,8 +72,12 @@ const writer = extract(
   "// ============================================================\n  // TESTNET ADMIN — GLOBAL STAKING PROJECT STAGES",
   "verified payment writer"
 );
-match("payer_pi_uid is canonical intent UID", writer, /payer_pi_uid:\s*clean\(context\.intent\.pi_uid\)/);
-match("Sandbox UID is retained in payment metadata", writer, /testnet_pi_uid:\s*clean\(piUser\.uid\)/);
+match("payer canonical UID is read from intent", writer,
+  /const payerPiUid = clean\(intent && intent\.pi_uid\)/);
+match("payer_pi_uid is canonical intent UID", writer, /payer_pi_uid:\s*payerPiUid/);
+match("Sandbox UID is read from verified Pi user", writer,
+  /const testnetPiUid = clean\(piUser && piUser\.uid\)/);
+match("Sandbox UID is retained in payment metadata", writer, /testnet_pi_uid:\s*testnetPiUid/);
 noMatch("payer_pi_uid is not set to Sandbox UID", writer, /payer_pi_uid:\s*clean\(piUser\.uid\)/);
 
 const pending = extract(
