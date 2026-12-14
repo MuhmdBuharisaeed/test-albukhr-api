@@ -126,7 +126,7 @@ function createTestnetLiquidityPaymentRouter({
 
       LIQUIDITY_READ_FAILED: 500,
       PROJECT_LIQUIDITY_ALREADY_READY: 409,
-      LIQUIDITY_AMOUNT_BELOW_REMAINING_REQUIREMENT: 400,
+      LIQUIDITY_CONTRIBUTION_BELOW_MINIMUM: 400,
 
       PAYMENT_ID_REQUIRED: 400,
       PAYMENT_COMPLETION_FIELDS_REQUIRED: 400,
@@ -809,7 +809,7 @@ function validatePaymentBasics(payment, options = {}) {
     };
     }
 
-    async function assertOwnerIdentityVerified(project) {
+  async function assertOwnerIdentityBound(project) {
     const projectId = clean(project?.id);
     const ownerUserId = clean(project?.owner_user_id);
 
@@ -817,41 +817,28 @@ function validatePaymentBasics(payment, options = {}) {
       throw new Error("PROJECT_OWNER_NOT_BOUND");
     }
 
+    // The project's owner_user_id is authoritative. Re-resolve that exact
+    // Testnet user and require both the canonical ALBUKHR UID and Pi Sandbox
+    // UID mapping. A profile-verification row is not a second identity source.
     const { data, error } = await supabase
-      .from("project_owner_profiles")
-      .select(
-        "id,project_id,owner_user_id,network," +
-        "profile_status,verification_status," +
-        "verified_at,verified_by"
-      )
-      .eq("project_id", projectId)
-      .eq("owner_user_id", ownerUserId)
+      .from("users")
+      .select("id,pi_uid,testnet_pi_uid,network")
+      .eq("id", ownerUserId)
       .eq("network", NETWORK)
       .maybeSingle();
 
     if (error) {
-      throw new Error("OWNER_IDENTITY_READ_FAILED");
-    }
-
-    if (!data) {
-      throw new Error("OWNER_IDENTITY_PROFILE_NOT_FOUND");
+      throw new Error("OWNER_USER_READ_FAILED");
     }
 
     if (
-      data.network !== NETWORK ||
-      clean(data.project_id) !== projectId ||
-      clean(data.owner_user_id) !== ownerUserId
+      !data ||
+      clean(data.id) !== ownerUserId ||
+      clean(data.network) !== NETWORK ||
+      !clean(data.pi_uid) ||
+      !clean(data.testnet_pi_uid)
     ) {
-      throw new Error("OWNER_IDENTITY_BINDING_INVALID");
-    }
-
-    if (
-      clean(data.profile_status).toLowerCase() !== "active" ||
-      clean(data.verification_status).toLowerCase() !== "verified" ||
-      !clean(data.verified_at) ||
-      !clean(data.verified_by)
-    ) {
-      throw new Error("OWNER_IDENTITY_VERIFICATION_REQUIRED");
+      throw new Error("OWNER_SANDBOX_IDENTITY_NOT_LINKED");
     }
 
     return data;
@@ -1123,12 +1110,16 @@ async function verifiedLiquidity(projectId) {
     const state = await fundingState(projectId, treasury);
     const amount = paymentAmount(payment);
 
+    // Stop new payments once the configured target is fully met.
     if (state.due <= 0) {
       throw new Error("PROJECT_LIQUIDITY_ALREADY_READY");
     }
 
-    if (amount < state.due) {
-      throw new Error("LIQUIDITY_AMOUNT_BELOW_REMAINING_REQUIREMENT");
+    // Contributions may be split into multiple Pi payments. Each payment
+    // must still meet the approved 100 PI minimum; verified ledger credits
+    // determine progress toward the target.
+    if (amount === null || amount < MIN_LIQUIDITY) {
+      throw new Error("LIQUIDITY_CONTRIBUTION_BELOW_MINIMUM");
     }
 
     return state;
@@ -1182,7 +1173,7 @@ async function verifiedLiquidity(projectId) {
 
   assertSessionIsProjectOwner(session, owner);
 
-  await assertOwnerIdentityVerified(project);
+  await assertOwnerIdentityBound(project);
 
   const treasury = await getTreasury(project.id);
 
@@ -1338,7 +1329,7 @@ return data;
 
         const owner = await getProjectOwner(project);
 
-    await assertOwnerIdentityVerified(project);
+    await assertOwnerIdentityBound(project);
 
     const treasury = await getTreasury(project.id);
 
@@ -1483,7 +1474,7 @@ return data;
 
       assertSessionIsProjectOwner(session, owner);
 
-      await assertOwnerIdentityVerified(project);
+      await assertOwnerIdentityBound(project);
 
       const treasury = await getTreasury(project.id);
 
@@ -1572,7 +1563,7 @@ return data;
         owner
       );
 
-      await assertOwnerIdentityVerified(project);
+      await assertOwnerIdentityBound(project);
 
       const treasury = await getTreasury(project.id);
 
@@ -1701,7 +1692,7 @@ return data;
 
       assertSessionIsProjectOwner(session, owner);
 
-      await assertOwnerIdentityVerified(project);
+      await assertOwnerIdentityBound(project);
 
       const treasury = await getTreasury(project.id);
 
@@ -1793,7 +1784,7 @@ return data;
 
       assertSessionIsProjectOwner(session, owner);
 
-      await assertOwnerIdentityVerified(project);
+      await assertOwnerIdentityBound(project);
 
       const treasury = await getTreasury(project.id);
 
@@ -2008,7 +1999,7 @@ if (!paymentDeveloperApproved(payment)) {
       );
 
       // Reconciliation must not bypass Owner identity verification.
-      await assertOwnerIdentityVerified(project);
+      await assertOwnerIdentityBound(project);
 
       const treasury = await getTreasury(project.id);
 
@@ -2132,7 +2123,7 @@ assertPaymentIsProjectOwnerPayment(
 );
 
 // Owner identity verification must remain mandatory.
-await assertOwnerIdentityVerified(state.project);
+await assertOwnerIdentityBound(state.project);
 
 // Use the treasury already validated by the helper.
 assertPaymentRecipientIsGlobalTreasury(
@@ -2244,7 +2235,7 @@ router.post("/incomplete", async (req, res) => {
     );
 
     // Owner identity verification remains mandatory.
-    await assertOwnerIdentityVerified(project);
+    await assertOwnerIdentityBound(project);
 
     // Confirm the project's Testnet treasury configuration.
     const treasury = await getTreasury(project.id);
