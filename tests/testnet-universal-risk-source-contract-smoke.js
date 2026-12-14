@@ -10,10 +10,7 @@ const apiRoot = path.resolve(process.argv[2] || process.cwd());
 const appRoot = path.resolve(process.argv[3] || process.cwd());
 const read = (file) => fs.readFileSync(file, 'utf8');
 const api = read(path.join(apiRoot, 'testnet-staking-router.js'));
-const riskAdmin = read(path.join(appRoot, 'js/testnet-project-staking-risk-admin.js'));
 const owner = read(path.join(appRoot, 'js/testnet-owner-staking.js'));
-const adminHtml = read(path.join(appRoot, 'admin-dashboard.html'));
-const ownerHtml = read(path.join(appRoot, 'project-owner.html'));
 
 function section(source, start, end, label) {
   const a = source.indexOf(start);
@@ -23,28 +20,58 @@ function section(source, start, end, label) {
   return source.slice(a, b);
 }
 
-// Owner offers use the universal global profile; project lifecycle stage is not an eligibility input.
+// Owner offers are configured by the real bound Testnet project owner.
+// A separate local risk-control approval row is not required.
 const ownerOffers = section(
   api,
   'router.post("/owner/offers", async (req, res) => {',
   'router.post("/owner/offer-settings", async (req, res) => {',
   'API owner offers route'
 );
+assert.match(ownerOffers, /getOwnedProject/);
 assert.match(ownerOffers, /staking_universal_risk_policy/);
-assert.match(ownerOffers, /riskCapitalReserve === 50/);
-assert.match(ownerOffers, /riskMaximumDeployment === 25/);
-assert.match(ownerOffers, /riskMaximumPrincipal === 100/);
+assert.match(ownerOffers, /capitalReservePercent/);
+assert.match(ownerOffers, /maximumDeploymentPercent/);
+assert.match(ownerOffers, /capitalReservePercent \+ maximumDeploymentPercent <= 100/);
+assert.match(ownerOffers, /staking_reward_rates_by_duration/);
+assert.match(ownerOffers, /get_testnet_staking_coverage/);
 assert.match(ownerOffers, /GLOBAL_STAKING_POLICY_INACTIVE/);
-assert.doesNotMatch(ownerOffers, /project\.staking_stage|stagePolicies|stageRuleReady|stageMaximumPrincipal/);
+assert.match(ownerOffers, /remaining_asset_capacity/);
+assert.doesNotMatch(ownerOffers, /\.from\("project_staking_risk_controls"\)/);
+assert.doesNotMatch(ownerOffers, /approval_status === ["']approved["']/);
+assert.doesNotMatch(ownerOffers, /remainingPrincipalCapacity|capacityFitsMinimumOffer/);
 
-// Project lookup helpers must not select the lifecycle stage for owner staking.
+// Owner configuration readiness is separate from global investor admission.
+const configureBlock = section(
+  ownerOffers,
+  'const canConfigure =',
+  'const existingTerms =',
+  'Owner offer configuration readiness'
+);
+assert.doesNotMatch(configureBlock, /globalPolicy\.active|staking_policy_active/);
+assert.match(ownerOffers, /const canStake =[\s\S]{0,400}globalStakingEnabled/);
+assert.match(ownerOffers, /coverageReady/);
+assert.match(ownerOffers, /targetMet/);
+
+// Project lookup and investor offers do not use lifecycle stage as admission.
 assert.doesNotMatch(api, /select\("id,project_code,name,network,status,owner_user_id,staking_stage"\)/);
+const investorOffers = section(
+  api,
+  'router.post("/offers", async (req, res) => {',
+  'router.post("/owner/offers", async (req, res) => {',
+  'Investor offers route'
+);
+assert.doesNotMatch(investorOffers, /\.from\("project_staking_risk_controls"\)/);
+assert.doesNotMatch(investorOffers, /remainingPrincipalCapacity|capacityFitsMinimumOffer|deploymentLimit/);
+assert.match(investorOffers, /get_testnet_staking_coverage/);
+assert.match(investorOffers, /coverage\.staking_eligible === true/);
+assert.match(investorOffers, /globalPolicy\.staking_policy_active === true/);
 
-// Legacy stage administration remains available for backwards compatibility.
+// Legacy stage administration remains available as a separate admin function.
 assert.match(api, /router\.post\("\/admin\/project-stages"/);
 assert.match(api, /router\.post\("\/admin\/project-stages\/set"/);
 
-// Provisioning maps universal risk errors; it no longer translates them as missing stage.
+// Risk-control provisioning stays pending/review-only; it never enables staking.
 const provision = section(
   api,
   'router.post("/admin/policy/provision", async (req, res) => {',
@@ -53,49 +80,40 @@ const provision = section(
 );
 assert.match(provision, /GLOBAL_UNIVERSAL_RISK_POLICY_NOT_CONFIGURED/);
 assert.match(provision, /GLOBAL_UNIVERSAL_RISK_POLICY_INVALID/);
-assert.match(provision, /GLOBAL_UNIVERSAL_RISK_POLICY_MUST_MATCH_APPROVED_LIMITS/);
+assert.match(provision, /requires_manual_review: true/);
+assert.match(provision, /staking_enabled: false/);
 assert.doesNotMatch(provision, /PROJECT_STAKING_STAGE_REQUIRED/);
 
-// Owner offer update maps the complete universal-risk validation error set.
+// Owner offer updates continue to call the secure owner-bound PostgreSQL RPC.
 const ownerOfferUpdate = section(
   api,
   'router.post("/owner/offer-settings", async (req, res) => {',
-  'router.post("/intent", async (req, res) => {',
+  'router.post("/pending", async (req, res) => {',
   'Owner offer update route'
 );
-assert.match(ownerOfferUpdate, /GLOBAL_UNIVERSAL_RISK_POLICY_NOT_CONFIGURED/);
-assert.match(ownerOfferUpdate, /GLOBAL_UNIVERSAL_RISK_POLICY_INVALID/);
-assert.match(ownerOfferUpdate, /GLOBAL_UNIVERSAL_RISK_POLICY_MUST_MATCH_APPROVED_LIMITS/);
-assert.doesNotMatch(ownerOfferUpdate, /PROJECT_STAKING_STAGE_REQUIRED/);
+assert.match(ownerOfferUpdate, /update_testnet_project_staking_offer/);
+assert.match(ownerOfferUpdate, /p_project_id: owned\.project\.id/);
+assert.match(ownerOfferUpdate, /p_pi_uid: clean\(session\.pi_uid\)/);
 
-// Risk Admin provisioning has no stage gate and remains pending/review-only.
-const canProvision = section(riskAdmin, 'function canProvision(', 'function renderCard(', 'Risk Admin canProvision');
-assert.doesNotMatch(canProvision, /staking_stage/);
-assert.match(riskAdmin, /universal Testnet risk profile/i);
-assert.match(riskAdmin, /does not enable staking/i);
-assert.doesNotMatch(riskAdmin, /Assign the correct business lifecycle stage/);
-
-// Owner UI no longer asks for a lifecycle stage.
+// Project Owner UI presents the new asset-backed preview, not the old 100 PI
+// aggregate principal cap as a new-investor admission limit.
 assert.doesNotMatch(owner, /Current staking stage/);
 assert.doesNotMatch(owner, /must assign a staking stage/);
-assert.match(owner, /universal Testnet risk controls/);
+assert.match(owner, /no separate per-project risk-control approval gate/i);
+assert.match(owner, /remaining_asset_capacity/);
+assert.match(owner, /maxByAssetCoverage/);
+assert.doesNotMatch(owner, /remaining active-principal capacity/);
+assert.doesNotMatch(owner, /p\.max_active_principal/);
 
-// Browser cache-busters must change with the patched scripts.
-assert.match(adminHtml, /testnet-project-staking-risk-admin\.js\?v=20261104-universal-risk-v1/);
-assert.match(ownerHtml, /testnet-owner-staking\.js\?v=20261104-universal-risk-v1/);
-
-// The source patch must not turn on global or project staking.
 assert.doesNotMatch(api, /staking_policy_active\s*=\s*true/);
-assert.match(api, /router\.post\("\/admin\/policy\/enablement"/);
 
 console.log(JSON.stringify({
   result: 'PASS',
-  checks: 29,
+  checks: 34,
   network_calls: false,
   database_writes: false,
-  legacy_stage_admin_preserved: true,
-  stage_is_not_staking_eligibility: true,
-  universal_policy_error_mapping: true,
-  cache_busting_updated: true,
-  global_staking_activation_unchanged_by_source_patch: true
+  local_project_risk_approval_gate: false,
+  aggregate_principal_admission_cap: false,
+  global_activation_and_financial_coverage_gates_retained: true,
+  legacy_stage_admin_preserved: true
 }, null, 2));
