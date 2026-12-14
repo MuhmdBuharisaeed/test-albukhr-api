@@ -125,7 +125,6 @@ function createTestnetLiquidityPaymentRouter({
       OWNER_IDENTITY_VERIFICATION_REQUIRED: 403,
 
       LIQUIDITY_READ_FAILED: 500,
-      PROJECT_LIQUIDITY_ALREADY_READY: 409,
       LIQUIDITY_CONTRIBUTION_BELOW_MINIMUM: 400,
 
       PAYMENT_ID_REQUIRED: 400,
@@ -1110,14 +1109,12 @@ async function verifiedLiquidity(projectId) {
     const state = await fundingState(projectId, treasury);
     const amount = paymentAmount(payment);
 
-    // Stop new payments once the configured target is fully met.
-    if (state.due <= 0) {
-      throw new Error("PROJECT_LIQUIDITY_ALREADY_READY");
-    }
-
-    // Contributions may be split into multiple Pi payments. Each payment
-    // must still meet the approved 100 PI minimum; verified ledger credits
-    // determine progress toward the target.
+    /*
+     * The configured liquidity target is a readiness threshold, not a cap.
+     * Once the target is met, the Project Owner may continue adding liquidity.
+     * The approved minimum applies to each separate contribution (100 PI);
+     * there is no fixed upper limit on total verified project liquidity.
+     */
     if (amount === null || amount < MIN_LIQUIDITY) {
       throw new Error("LIQUIDITY_CONTRIBUTION_BELOW_MINIMUM");
     }
