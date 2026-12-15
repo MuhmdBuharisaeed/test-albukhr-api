@@ -1,5 +1,6 @@
 const express = require("express");
 const crypto = require("crypto");
+const createTestnetWithdrawalReadinessEvidenceRouter = require("./testnet-withdrawal-readiness-evidence-router");
 
 /*
  * ALBUKHR TESTNET GLOBAL TRANSACTION CONTROL ROUTER v1
@@ -215,76 +216,76 @@ function createTestnetGlobalTransactionControlRouter({
 
     const feeTablesReady = !assessmentProbe.error && !feeLedgerProbe.error;
     const activeRows = Array.isArray(activeTreasuries.data)
-  ? activeTreasuries.data
-  : [];
+      ? activeTreasuries.data
+      : [];
 
-const activeProjectIds = [
-  ...new Set(
-    activeRows
-      .map((row) => clean(row.project_id))
-      .filter(Boolean)
-  ),
-];
+    const activeProjectIds = [
+      ...new Set(
+        activeRows
+          .map((row) => clean(row.project_id))
+          .filter(Boolean)
+      ),
+    ];
 
-const approvedProjectResult = activeProjectIds.length
-  ? await supabase
-      .from("projects")
-      .select("id")
-      .eq("network", NETWORK)
-      .eq("status", "approved")
-      .in("id", activeProjectIds)
-  : { data: [], error: null };
+    const approvedProjectResult = activeProjectIds.length
+      ? await supabase
+          .from("projects")
+          .select("id")
+          .eq("network", NETWORK)
+          .eq("status", "approved")
+          .in("id", activeProjectIds)
+      : { data: [], error: null };
 
-if (approvedProjectResult.error) {
-  throw new Error("GLOBAL_TRANSACTION_CONTROL_STATUS_READ_FAILED");
-}
+    if (approvedProjectResult.error) {
+      throw new Error("GLOBAL_TRANSACTION_CONTROL_STATUS_READ_FAILED");
+    }
 
-const approvedProjectIds = new Set(
-  (approvedProjectResult.data || []).map((row) => clean(row.id))
-);
-
-const treasuryCoverageResults = await Promise.all(
-  activeRows
-    .filter((row) => approvedProjectIds.has(clean(row.project_id)))
-    .map(async (row) => {
-      const { data, error } = await supabase.rpc(
-        "get_testnet_staking_coverage",
-        { p_project_id: row.project_id }
-      );
-
-      if (error) {
-        throw new Error("GLOBAL_TRANSACTION_CONTROL_STATUS_READ_FAILED");
-      }
-
-      const coverage = Array.isArray(data) ? data[0] : data;
-
-      return { row, coverage };
-    })
-);
-
-const activeTreasuriesReady =
-  !activeTreasuries.error &&
-  activeRows.length > 0 &&
-  activeRows.every(
-    (row) =>
-      clean(row.treasury_wallet) === clean(policy.treasury_wallet)
-  ) &&
-  treasuryCoverageResults.some(({ row, coverage }) => {
-    const required = numeric(row.required_liquidity);
-    const summaryVerified = numeric(row.verified_liquidity);
-    const ledgerVerified = numeric(
-      coverage && coverage.verified_liquidity_contributed
+    const approvedProjectIds = new Set(
+      (approvedProjectResult.data || []).map((row) => clean(row.id))
     );
 
-    return (
-      required !== null &&
-      summaryVerified !== null &&
-      ledgerVerified !== null &&
-      required >= numeric(policy.minimum_project_liquidity) &&
-      summaryVerified >= required &&
-      ledgerVerified >= required
+    const treasuryCoverageResults = await Promise.all(
+      activeRows
+        .filter((row) => approvedProjectIds.has(clean(row.project_id)))
+        .map(async (row) => {
+          const { data, error } = await supabase.rpc(
+            "get_testnet_staking_coverage",
+            { p_project_id: row.project_id }
+          );
+
+          if (error) {
+            throw new Error("GLOBAL_TRANSACTION_CONTROL_STATUS_READ_FAILED");
+          }
+
+          const coverage = Array.isArray(data) ? data[0] : data;
+
+          return { row, coverage };
+        })
     );
-  });
+
+    const activeTreasuriesReady =
+      !activeTreasuries.error &&
+      activeRows.length > 0 &&
+      activeRows.every(
+        (row) =>
+          clean(row.treasury_wallet) === clean(policy.treasury_wallet)
+      ) &&
+      treasuryCoverageResults.some(({ row, coverage }) => {
+        const required = numeric(row.required_liquidity);
+        const summaryVerified = numeric(row.verified_liquidity);
+        const ledgerVerified = numeric(
+          coverage && coverage.verified_liquidity_contributed
+        );
+
+        return (
+          required !== null &&
+          summaryVerified !== null &&
+          ledgerVerified !== null &&
+          required >= numeric(policy.minimum_project_liquidity) &&
+          summaryVerified >= required &&
+          ledgerVerified >= required
+        );
+      });
 
     pushCheck(treasuryChecks, "pi_api", "Pi Testnet API and app wallet", treasuryApiReady,
       treasuryApiReady ? "API key and Testnet app wallet are configured." : "PI_API_KEY or PI_TESTNET_APP_WALLET is missing.");
@@ -316,12 +317,12 @@ const activeTreasuriesReady =
     const ratesReady = Object.keys(expectedRates).every((duration) => Number(rewardRates[duration]) === expectedRates[duration]);
     const stagePolicyReady = policy.staking_stage_policies && typeof policy.staking_stage_policies === "object" && !Array.isArray(policy.staking_stage_policies) && Object.keys(policy.staking_stage_policies).length > 0;
     const stakingConfigReady =
-  riskConfigReady &&
-  durationsReady &&
-  ratesReady &&
-  numeric(policy.staking_minimum_stake_amount) >= 10 &&
-  numeric(policy.staking_reward_reserve_coverage_percent) >= 100 &&
-  numeric(policy.minimum_project_liquidity) >= 100;
+      riskConfigReady &&
+      durationsReady &&
+      ratesReady &&
+      numeric(policy.staking_minimum_stake_amount) >= 10 &&
+      numeric(policy.staking_reward_reserve_coverage_percent) >= 100 &&
+      numeric(policy.minimum_project_liquidity) >= 100;
 
     const [pendingIntentResult, deploymentGuardProbe] = await Promise.all([
       supabase.from("testnet_stake_intents")
@@ -531,6 +532,17 @@ const activeTreasuriesReady =
       return sendError(res, error);
     }
   });
+
+  // Register the separate Super Admin withdrawal evidence routes after the
+  // existing Treasury/Staking routes, under the same /staking API prefix.
+  // The evidence router validates Testnet Super Admin sessions and delegates
+  // evidence writes/withdrawal activation to the guarded database RPCs.
+  router.use(createTestnetWithdrawalReadinessEvidenceRouter({
+    supabase,
+    piApiKey,
+    piTestnetAppWallet: APP_WALLET,
+    payoutWalletConfigured: PAYOUT_WALLET_CONFIGURED
+  }));
 
   return router;
 }
