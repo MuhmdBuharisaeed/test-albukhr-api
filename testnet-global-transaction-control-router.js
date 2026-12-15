@@ -96,6 +96,12 @@ function createTestnetGlobalTransactionControlRouter({
       TESTNET_ADMIN_SESSION_REVOKED: 401,
       TESTNET_ADMIN_SESSION_EXPIRED: 401,
       TESTNET_ADMIN_SESSION_LOOKUP_FAILED: 500,
+      TESTNET_SESSION_REQUIRED: 401,
+      TESTNET_SESSION_INVALID: 401,
+      TESTNET_SESSION_REVOKED: 401,
+      TESTNET_SESSION_EXPIRED: 401,
+      TESTNET_SESSION_LOOKUP_FAILED: 500,
+      GLOBAL_WITHDRAWAL_STATUS_READ_FAILED: 503,
       GLOBAL_TRANSACTION_CONTROL_SUPER_ADMIN_REQUIRED: 403,
       GLOBAL_TRANSACTION_CONTROL_FIELDS_REQUIRED: 400,
       GLOBAL_TRANSACTION_CONTROL_REASON_REQUIRED: 400,
@@ -117,6 +123,11 @@ function createTestnetGlobalTransactionControlRouter({
     };
     const messages = {
       TESTNET_ADMIN_SESSION_REQUIRED: "A valid Testnet Super Admin session is required.",
+      TESTNET_SESSION_REQUIRED: "A valid Testnet investor session is required.",
+      TESTNET_SESSION_INVALID: "The Testnet investor session is invalid.",
+      TESTNET_SESSION_REVOKED: "The Testnet investor session has been revoked.",
+      TESTNET_SESSION_EXPIRED: "The Testnet investor session has expired.",
+      GLOBAL_WITHDRAWAL_STATUS_READ_FAILED: "Testnet withdrawal availability could not be verified. Withdrawals remain locked.",
       TESTNET_ADMIN_SESSION_INVALID: "The Testnet admin session is invalid.",
       TESTNET_ADMIN_SESSION_REVOKED: "The Testnet admin session has been revoked.",
       TESTNET_ADMIN_SESSION_EXPIRED: "The Testnet admin session has expired.",
@@ -142,6 +153,29 @@ function createTestnetGlobalTransactionControlRouter({
       error: code,
       message: messages[code] || "The global Testnet control request failed. Review the current configuration and try again."
     });
+  }
+
+  async function getTestnetSession(req) {
+    const token = clean(req.get("x-testnet-session"));
+    if (!token) throw new Error("TESTNET_SESSION_REQUIRED");
+
+    const { data, error } = await supabase
+      .from("testnet_sessions")
+      .select("id,pi_uid,network,expires_at,revoked_at")
+      .eq("session_hash", hashToken(token))
+      .eq("network", NETWORK)
+      .maybeSingle();
+
+    if (error) throw new Error("TESTNET_SESSION_LOOKUP_FAILED");
+    if (!data) throw new Error("TESTNET_SESSION_INVALID");
+    if (data.revoked_at) throw new Error("TESTNET_SESSION_REVOKED");
+    if (!data.expires_at || new Date(data.expires_at).getTime() <= Date.now()) {
+      throw new Error("TESTNET_SESSION_EXPIRED");
+    }
+    if (!clean(data.pi_uid) || data.network !== NETWORK) {
+      throw new Error("TESTNET_SESSION_INVALID");
+    }
+    return data;
   }
 
   async function getSuperAdmin(req) {
@@ -454,6 +488,36 @@ function createTestnetGlobalTransactionControlRouter({
       audit: auditRows || []
     };
   }
+
+  // Investor-facing, read-only status. The server session and Testnet policy
+  // row are authoritative; the browser cannot enable withdrawals locally.
+  router.post("/withdrawal/status", async (req, res) => {
+    try {
+      await getTestnetSession(req);
+      const { data: policy, error } = await supabase
+        .from("testnet_global_treasury_policy")
+        .select("network,active,withdrawal_enabled")
+        .eq("singleton_id", 1)
+        .eq("network", NETWORK)
+        .maybeSingle();
+
+      if (error || !policy || policy.network !== NETWORK ||
+          typeof policy.active !== "boolean" ||
+          typeof policy.withdrawal_enabled !== "boolean") {
+        throw new Error("GLOBAL_WITHDRAWAL_STATUS_READ_FAILED");
+      }
+
+      return res.json({
+        success: true,
+        network: NETWORK,
+        enabled: policy.active === true && policy.withdrawal_enabled === true,
+        treasury_active: policy.active === true
+      });
+    } catch (error) {
+      console.error("[TESTNET WITHDRAWAL STATUS]", clean(error && error.message));
+      return sendError(res, error);
+    }
+  });
 
   router.post("/admin/global-controls", async (req, res) => {
     try {
