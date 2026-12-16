@@ -115,6 +115,8 @@ function createTestnetOutflowFeeRouter({
       PI_ACCESS_TOKEN_VERIFY_FAILED: 502,
       
       PI_USER_SESSION_MISMATCH: 403,
+
+      GLOBAL_WITHDRAWALS_PAUSED: 423,
       
       PI_PAYMENT_NOT_FOUND: 404,
       PI_PAYMENT_READ_FAILED: 502,
