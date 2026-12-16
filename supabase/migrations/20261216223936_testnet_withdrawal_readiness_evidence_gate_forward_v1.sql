@@ -1,0 +1,588 @@
+-- ALBUKHR Testnet Withdrawal Readiness Evidence Gate v1
+-- Forward migration applied to the Testnet Supabase project.
+-- TESTNET ONLY. Mainnet is intentionally untouched.
+--
+-- Dependency: 20261115090000_testnet_global_withdrawal_control_v1.sql
+-- This migration does not submit payments, payouts, or reconciliation actions.
+-- It creates a fail-closed evidence register and makes the database refuse to
+-- enable withdrawals until three independently verified evidence records exist.
+
+BEGIN;
+
+DO $preflight$
+DECLARE
+  v_definition text;
+BEGIN
+  IF to_regclass('public.testnet_global_treasury_policy') IS NULL
+     OR to_regclass('public.testnet_global_transaction_control_audit') IS NULL
+     OR to_regclass('public.testnet_admin_sessions') IS NULL THEN
+    RAISE EXCEPTION 'PRECHECK_FAILED: Testnet global-control prerequisites are missing';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'testnet_global_treasury_policy'
+      AND column_name = 'withdrawal_enabled'
+      AND data_type = 'boolean'
+      AND is_nullable = 'NO'
+  ) THEN
+    RAISE EXCEPTION 'PRECHECK_FAILED: withdrawal control migration must be applied first';
+  END IF;
+
+  IF to_regprocedure('public.set_testnet_global_transaction_control(uuid,text,boolean,text,text,boolean,boolean)') IS NULL THEN
+    RAISE EXCEPTION 'PRECHECK_FAILED: global transaction-control RPC is missing';
+  END IF;
+
+  SELECT pg_get_functiondef(
+    'public.set_testnet_global_transaction_control(uuid,text,boolean,text,text,boolean,boolean)'::regprocedure
+  ) INTO v_definition;
+
+  IF position('v_policy.withdrawal_enabled' IN v_definition) = 0
+     OR position('''withdrawals''' IN v_definition) = 0 THEN
+    RAISE EXCEPTION 'PRECHECK_FAILED: base Withdrawals control branch is not installed';
+  END IF;
+
+  IF (SELECT count(*) FROM public.testnet_global_treasury_policy
+      WHERE singleton_id = 1 AND network = 'testnet') <> 1 THEN
+    RAISE EXCEPTION 'PRECHECK_FAILED: expected exactly one Testnet global policy row';
+  END IF;
+
+  IF to_regclass('public.testnet_withdrawal_readiness_evidence') IS NOT NULL THEN
+    RAISE EXCEPTION 'PRECHECK_FAILED: evidence table already exists; review migration drift before proceeding';
+  END IF;
+END;
+$preflight$;
+
+CREATE TABLE public.testnet_withdrawal_readiness_evidence (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  network text NOT NULL DEFAULT 'testnet',
+  evidence_key text NOT NULL,
+  status text NOT NULL DEFAULT 'pending',
+  environment text NOT NULL DEFAULT 'testnet',
+  test_result text,
+  test_run_reference text,
+  frontend_commit_sha text,
+  api_commit_sha text,
+  testnet_transaction_reference text,
+  evidence_reference text,
+  evidence_sha256 text,
+  verified_by_admin_session_id uuid,
+  verified_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT testnet_withdrawal_readiness_evidence_network_check
+    CHECK (network = 'testnet'),
+  CONSTRAINT testnet_withdrawal_readiness_evidence_key_check
+    CHECK (evidence_key IN ('u2a_fee_payment', 'a2u_payout', 'reconciliation')),
+  CONSTRAINT testnet_withdrawal_readiness_evidence_status_check
+    CHECK (status IN ('pending', 'verified', 'rejected')),
+  CONSTRAINT testnet_withdrawal_readiness_evidence_environment_check
+    CHECK (environment = 'testnet'),
+  CONSTRAINT testnet_withdrawal_readiness_evidence_verified_fields_check
+    CHECK (
+      status <> 'verified'
+      OR (
+        test_result IS NOT NULL
+        AND test_result = 'passed'
+        AND length(trim(coalesce(test_run_reference, ''))) >= 8
+        AND frontend_commit_sha IS NOT NULL
+        AND frontend_commit_sha ~ '^[0-9a-fA-F]{40}$'
+        AND api_commit_sha IS NOT NULL
+        AND api_commit_sha ~ '^[0-9a-fA-F]{40}$'
+        AND length(trim(coalesce(testnet_transaction_reference, ''))) >= 8
+        AND length(trim(coalesce(evidence_reference, ''))) >= 8
+        AND evidence_sha256 IS NOT NULL
+        AND evidence_sha256 ~ '^[0-9a-fA-F]{64}$'
+        AND verified_by_admin_session_id IS NOT NULL
+        AND verified_at IS NOT NULL
+      )
+    ),
+  CONSTRAINT testnet_withdrawal_readiness_evidence_network_key_unique
+    UNIQUE (network, evidence_key)
+);
+
+COMMENT ON TABLE public.testnet_withdrawal_readiness_evidence IS
+  'Testnet-only certification register for the three real withdrawal readiness tests. Mock-only or CI-only evidence is not sufficient.';
+COMMENT ON COLUMN public.testnet_withdrawal_readiness_evidence.testnet_transaction_reference IS
+  'Reference to the actual Pi Testnet payment or payout transaction used by the evidence item; required for all three evidence types.';
+COMMENT ON COLUMN public.testnet_withdrawal_readiness_evidence.evidence_sha256 IS
+  'SHA-256 digest of the reviewed evidence artifact or evidence manifest.';
+
+CREATE TABLE public.testnet_withdrawal_readiness_evidence_audit (
+  id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  network text NOT NULL DEFAULT 'testnet' CHECK (network = 'testnet'),
+  evidence_id uuid NOT NULL,
+  evidence_key text NOT NULL,
+  action text NOT NULL CHECK (action IN ('INSERT', 'UPDATE')),
+  changed_by_admin_session_id uuid,
+  before_state jsonb,
+  after_state jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+COMMENT ON TABLE public.testnet_withdrawal_readiness_evidence_audit IS
+  'Append-only Testnet audit history for readiness evidence submissions and certifications.';
+
+ALTER TABLE public.testnet_withdrawal_readiness_evidence ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.testnet_withdrawal_readiness_evidence_audit ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON TABLE public.testnet_withdrawal_readiness_evidence
+  FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON TABLE public.testnet_withdrawal_readiness_evidence_audit
+  FROM PUBLIC, anon, authenticated, service_role;
+-- The audit table is append-only to application roles. SECURITY DEFINER trigger
+-- ownership is the only write path; service_role cannot edit or erase history.
+-- The evidence tables are intentionally not exposed as direct Data API
+-- resources. The API uses the narrow service_role-only RPCs below instead.
+REVOKE ALL ON TABLE public.testnet_withdrawal_readiness_evidence
+  FROM service_role;
+REVOKE ALL ON SEQUENCE public.testnet_withdrawal_readiness_evidence_audit_id_seq
+  FROM PUBLIC, anon, authenticated, service_role;
+
+-- Seed exactly three pending rows. This does not certify or activate anything.
+INSERT INTO public.testnet_withdrawal_readiness_evidence (
+  network, evidence_key, status, environment
+) VALUES
+  ('testnet', 'u2a_fee_payment', 'pending', 'testnet'),
+  ('testnet', 'a2u_payout', 'pending', 'testnet'),
+  ('testnet', 'reconciliation', 'pending', 'testnet');
+
+CREATE OR REPLACE FUNCTION public.guard_testnet_withdrawal_readiness_evidence_write()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $function$
+DECLARE
+  v_admin_valid boolean;
+  v_withdrawals_enabled boolean;
+BEGIN
+  IF coalesce(current_setting('request.jwt.claim.role', true), '') <> 'service_role' THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'SERVICE_ROLE_REQUIRED';
+  END IF;
+
+  IF NEW.network IS DISTINCT FROM 'testnet'
+     OR NEW.environment IS DISTINCT FROM 'testnet' THEN
+    RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'WITHDRAWAL_EVIDENCE_TESTNET_ONLY';
+  END IF;
+
+  -- Lock the same policy row used by the global-control RPC. This closes
+  -- the race where evidence could be changed concurrently with activation.
+  SELECT p.withdrawal_enabled
+    INTO v_withdrawals_enabled
+  FROM public.testnet_global_treasury_policy p
+  WHERE p.singleton_id = 1
+    AND p.network = 'testnet'
+  FOR SHARE;
+
+  IF v_withdrawals_enabled IS DISTINCT FROM false THEN
+    RAISE EXCEPTION USING
+      ERRCODE = '55000',
+      MESSAGE = 'GLOBAL_WITHDRAWALS_MUST_BE_PAUSED_BEFORE_EVIDENCE_CHANGE';
+  END IF;
+
+  IF NEW.status = 'verified' THEN
+    SELECT EXISTS (
+      SELECT 1
+      FROM public.testnet_admin_sessions s
+      WHERE s.id = NEW.verified_by_admin_session_id
+        AND s.network = 'testnet'
+        AND s.revoked_at IS NULL
+        AND s.expires_at > now()
+        AND 'super_admin' = ANY(s.roles)
+    ) INTO v_admin_valid;
+
+    IF v_admin_valid IS DISTINCT FROM true THEN
+      RAISE EXCEPTION USING
+        ERRCODE = '42501',
+        MESSAGE = 'WITHDRAWAL_EVIDENCE_VERIFIER_NOT_ACTIVE_TESTNET_SUPER_ADMIN';
+    END IF;
+
+    IF NEW.test_result IS DISTINCT FROM 'passed'
+       OR length(trim(coalesce(NEW.test_run_reference, ''))) < 8
+       OR NEW.frontend_commit_sha IS NULL
+       OR NEW.frontend_commit_sha !~ '^[0-9a-fA-F]{40}$'
+       OR NEW.api_commit_sha IS NULL
+       OR NEW.api_commit_sha !~ '^[0-9a-fA-F]{40}$'
+       OR length(trim(coalesce(NEW.testnet_transaction_reference, ''))) < 8
+       OR length(trim(coalesce(NEW.evidence_reference, ''))) < 8
+       OR NEW.evidence_sha256 IS NULL
+       OR NEW.evidence_sha256 !~ '^[0-9a-fA-F]{64}$'
+       OR NEW.verified_at IS NULL THEN
+      RAISE EXCEPTION USING
+        ERRCODE = '23514',
+        MESSAGE = 'WITHDRAWAL_READINESS_EVIDENCE_FIELDS_INCOMPLETE';
+    END IF;
+  END IF;
+
+  NEW.updated_at := now();
+  RETURN NEW;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.guard_testnet_withdrawal_readiness_evidence_write()
+  FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER testnet_withdrawal_readiness_evidence_write_guard
+  BEFORE INSERT OR UPDATE ON public.testnet_withdrawal_readiness_evidence
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_testnet_withdrawal_readiness_evidence_write();
+
+CREATE OR REPLACE FUNCTION public.audit_testnet_withdrawal_readiness_evidence()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $function$
+BEGIN
+  INSERT INTO public.testnet_withdrawal_readiness_evidence_audit (
+    network,
+    evidence_id,
+    evidence_key,
+    action,
+    changed_by_admin_session_id,
+    before_state,
+    after_state
+  ) VALUES (
+    'testnet',
+    NEW.id,
+    NEW.evidence_key,
+    TG_OP,
+    NEW.verified_by_admin_session_id,
+    CASE WHEN TG_OP = 'UPDATE' THEN to_jsonb(OLD) ELSE NULL END,
+    to_jsonb(NEW)
+  );
+  RETURN NEW;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.audit_testnet_withdrawal_readiness_evidence()
+  FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER testnet_withdrawal_readiness_evidence_audit
+  AFTER INSERT OR UPDATE ON public.testnet_withdrawal_readiness_evidence
+  FOR EACH ROW
+  EXECUTE FUNCTION public.audit_testnet_withdrawal_readiness_evidence();
+
+CREATE OR REPLACE FUNCTION public.get_testnet_withdrawal_readiness_evidence()
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $function$
+DECLARE
+  v_evidence jsonb;
+BEGIN
+  IF coalesce(current_setting('request.jwt.claim.role', true), '') <> 'service_role' THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'SERVICE_ROLE_REQUIRED';
+  END IF;
+
+  SELECT coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', e.id,
+        'evidence_key', e.evidence_key,
+        'status', e.status,
+        'environment', e.environment,
+        'test_result', e.test_result,
+        'test_run_reference', e.test_run_reference,
+        'frontend_commit_sha', e.frontend_commit_sha,
+        'api_commit_sha', e.api_commit_sha,
+        'testnet_transaction_reference', e.testnet_transaction_reference,
+        'evidence_reference', e.evidence_reference,
+        'evidence_sha256', e.evidence_sha256,
+        'verified_by_admin_session_id', e.verified_by_admin_session_id,
+        'verified_at', e.verified_at,
+        'updated_at', e.updated_at
+      ) ORDER BY e.evidence_key
+    ),
+    '[]'::jsonb
+  ) INTO v_evidence
+  FROM public.testnet_withdrawal_readiness_evidence e
+  WHERE e.network = 'testnet';
+
+  RETURN jsonb_build_object('success', true, 'network', 'testnet', 'evidence', v_evidence);
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.get_testnet_withdrawal_readiness_evidence()
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.get_testnet_withdrawal_readiness_evidence()
+  TO service_role;
+
+CREATE OR REPLACE FUNCTION public.record_testnet_withdrawal_readiness_evidence(
+  p_admin_session_id uuid,
+  p_evidence_key text,
+  p_test_run_reference text,
+  p_frontend_commit_sha text,
+  p_api_commit_sha text,
+  p_testnet_transaction_reference text,
+  p_evidence_reference text,
+  p_evidence_sha256 text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $function$
+DECLARE
+  v_admin public.testnet_admin_sessions%ROWTYPE;
+  v_evidence public.testnet_withdrawal_readiness_evidence%ROWTYPE;
+  v_key text := lower(trim(coalesce(p_evidence_key, '')));
+BEGIN
+  IF coalesce(current_setting('request.jwt.claim.role', true), '') <> 'service_role' THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'SERVICE_ROLE_REQUIRED';
+  END IF;
+
+  IF p_admin_session_id IS NULL
+     OR v_key NOT IN ('u2a_fee_payment', 'a2u_payout', 'reconciliation')
+     OR length(trim(coalesce(p_test_run_reference, ''))) < 8
+     OR p_frontend_commit_sha IS NULL
+     OR p_frontend_commit_sha !~ '^[0-9a-fA-F]{40}$'
+     OR p_api_commit_sha IS NULL
+     OR p_api_commit_sha !~ '^[0-9a-fA-F]{40}$'
+     OR length(trim(coalesce(p_testnet_transaction_reference, ''))) < 8
+     OR length(trim(coalesce(p_evidence_reference, ''))) < 8
+     OR p_evidence_sha256 IS NULL
+     OR p_evidence_sha256 !~ '^[0-9a-fA-F]{64}$' THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'WITHDRAWAL_READINESS_EVIDENCE_FIELDS_INCOMPLETE';
+  END IF;
+
+  SELECT * INTO v_admin
+  FROM public.testnet_admin_sessions s
+  WHERE s.id = p_admin_session_id
+    AND s.network = 'testnet'
+    AND s.revoked_at IS NULL
+    AND s.expires_at > now()
+    AND 'super_admin' = ANY(s.roles)
+  FOR SHARE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING
+      ERRCODE = '42501',
+      MESSAGE = 'WITHDRAWAL_EVIDENCE_VERIFIER_NOT_ACTIVE_TESTNET_SUPER_ADMIN';
+  END IF;
+
+  INSERT INTO public.testnet_withdrawal_readiness_evidence (
+    network,
+    evidence_key,
+    status,
+    environment,
+    test_result,
+    test_run_reference,
+    frontend_commit_sha,
+    api_commit_sha,
+    testnet_transaction_reference,
+    evidence_reference,
+    evidence_sha256,
+    verified_by_admin_session_id,
+    verified_at
+  ) VALUES (
+    'testnet',
+    v_key,
+    'verified',
+    'testnet',
+    'passed',
+    trim(p_test_run_reference),
+    lower(trim(p_frontend_commit_sha)),
+    lower(trim(p_api_commit_sha)),
+    trim(p_testnet_transaction_reference),
+    trim(p_evidence_reference),
+    lower(trim(p_evidence_sha256)),
+    v_admin.id,
+    now()
+  )
+  ON CONFLICT (network, evidence_key) DO UPDATE
+  SET status = EXCLUDED.status,
+      environment = EXCLUDED.environment,
+      test_result = EXCLUDED.test_result,
+      test_run_reference = EXCLUDED.test_run_reference,
+      frontend_commit_sha = EXCLUDED.frontend_commit_sha,
+      api_commit_sha = EXCLUDED.api_commit_sha,
+      testnet_transaction_reference = EXCLUDED.testnet_transaction_reference,
+      evidence_reference = EXCLUDED.evidence_reference,
+      evidence_sha256 = EXCLUDED.evidence_sha256,
+      verified_by_admin_session_id = EXCLUDED.verified_by_admin_session_id,
+      verified_at = EXCLUDED.verified_at,
+      updated_at = now()
+  RETURNING * INTO v_evidence;
+
+  RETURN jsonb_build_object(
+    'success', true,
+    'network', 'testnet',
+    'evidence_key', v_evidence.evidence_key,
+    'status', v_evidence.status,
+    'verified_at', v_evidence.verified_at
+  );
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.record_testnet_withdrawal_readiness_evidence(
+  uuid, text, text, text, text, text, text, text
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_testnet_withdrawal_readiness_evidence(
+  uuid, text, text, text, text, text, text, text
+) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.assert_testnet_withdrawal_readiness_evidence()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $function$
+DECLARE
+  v_missing text[];
+BEGIN
+  SELECT array_agg(required.evidence_key ORDER BY required.evidence_key)
+    INTO v_missing
+  FROM (
+    VALUES
+      ('u2a_fee_payment'::text),
+      ('a2u_payout'::text),
+      ('reconciliation'::text)
+  ) AS required(evidence_key)
+  LEFT JOIN public.testnet_withdrawal_readiness_evidence e
+    ON e.network = 'testnet'
+   AND e.evidence_key = required.evidence_key
+  WHERE e.id IS NULL
+     OR e.status IS DISTINCT FROM 'verified'
+     OR e.environment IS DISTINCT FROM 'testnet'
+     OR e.test_result IS DISTINCT FROM 'passed'
+     OR length(trim(coalesce(e.test_run_reference, ''))) < 8
+     OR e.frontend_commit_sha IS NULL
+     OR e.frontend_commit_sha !~ '^[0-9a-fA-F]{40}$'
+     OR e.api_commit_sha IS NULL
+     OR e.api_commit_sha !~ '^[0-9a-fA-F]{40}$'
+     OR length(trim(coalesce(e.testnet_transaction_reference, ''))) < 8
+     OR length(trim(coalesce(e.evidence_reference, ''))) < 8
+     OR e.evidence_sha256 IS NULL
+     OR e.evidence_sha256 !~ '^[0-9a-fA-F]{64}$'
+     OR e.verified_by_admin_session_id IS NULL
+     OR e.verified_at IS NULL;
+
+  IF coalesce(cardinality(v_missing), 0) > 0 THEN
+    RAISE EXCEPTION USING
+      ERRCODE = '55000',
+      MESSAGE = 'GLOBAL_WITHDRAWAL_READINESS_EVIDENCE_INCOMPLETE',
+      DETAIL = array_to_string(v_missing, ',');
+  END IF;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.assert_testnet_withdrawal_readiness_evidence()
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.assert_testnet_withdrawal_readiness_evidence()
+  TO service_role;
+
+-- Patch only the withdrawals branch introduced by the prerequisite migration.
+-- The Treasury and Staking branches are left byte-for-byte unchanged.
+DO $patch_withdrawals_branch$
+DECLARE
+  v_signature regprocedure :=
+    'public.set_testnet_global_transaction_control(uuid,text,boolean,text,text,boolean,boolean)'::regprocedure;
+  v_definition text;
+  v_old text := $old$v_previous := v_policy.withdrawal_enabled;
+
+    IF p_enabled THEN$old$;
+  v_new text := $new$v_previous := v_policy.withdrawal_enabled;
+
+    IF p_enabled THEN
+      PERFORM public.assert_testnet_withdrawal_readiness_evidence();$new$;
+BEGIN
+  SELECT pg_get_functiondef(v_signature) INTO v_definition;
+
+  IF v_definition IS NULL
+     OR position(v_old IN v_definition) = 0
+     OR length(v_definition) - length(replace(v_definition, v_old, '')) <> length(v_old) THEN
+    RAISE EXCEPTION 'PRECHECK_FAILED: exact withdrawals activation branch anchor was not found exactly once';
+  END IF;
+
+  v_definition := replace(v_definition, v_old, v_new);
+
+  IF position('assert_testnet_withdrawal_readiness_evidence' IN v_definition) = 0 THEN
+    RAISE EXCEPTION 'POSTCHECK_FAILED: withdrawals evidence gate was not inserted into global control RPC';
+  END IF;
+
+  EXECUTE v_definition;
+END;
+$patch_withdrawals_branch$;
+
+-- Defence in depth: even a direct policy-row update cannot set the switch TRUE
+-- without all three certified evidence records. Turning it OFF is always safe.
+CREATE OR REPLACE FUNCTION public.guard_testnet_withdrawal_policy_activation()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $function$
+BEGIN
+  IF NEW.network = 'testnet' AND NEW.withdrawal_enabled IS TRUE THEN
+    PERFORM public.assert_testnet_withdrawal_readiness_evidence();
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.guard_testnet_withdrawal_policy_activation()
+  FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER testnet_withdrawal_policy_activation_evidence_guard
+  BEFORE INSERT OR UPDATE OF withdrawal_enabled
+  ON public.testnet_global_treasury_policy
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_testnet_withdrawal_policy_activation();
+
+-- Fail the migration if the DB RPC or direct-update trigger is not protected.
+DO $postflight$
+DECLARE
+  v_definition text;
+BEGIN
+  SELECT pg_get_functiondef(
+    'public.set_testnet_global_transaction_control(uuid,text,boolean,text,text,boolean,boolean)'::regprocedure
+  ) INTO v_definition;
+
+  IF position('assert_testnet_withdrawal_readiness_evidence' IN v_definition) = 0 THEN
+    RAISE EXCEPTION 'POSTCHECK_FAILED: global control RPC is not protected by the evidence gate';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_trigger t
+    JOIN pg_class c ON c.oid = t.tgrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'testnet_global_treasury_policy'
+      AND t.tgname = 'testnet_withdrawal_policy_activation_evidence_guard'
+      AND NOT t.tgisinternal
+      AND t.tgenabled IN ('O', 'A')
+  ) THEN
+    RAISE EXCEPTION 'POSTCHECK_FAILED: direct policy activation evidence trigger is missing or disabled';
+  END IF;
+
+  IF has_table_privilege('anon', 'public.testnet_withdrawal_readiness_evidence', 'SELECT')
+     OR has_table_privilege('authenticated', 'public.testnet_withdrawal_readiness_evidence', 'SELECT')
+     OR has_table_privilege('service_role', 'public.testnet_withdrawal_readiness_evidence', 'SELECT')
+     OR has_table_privilege('service_role', 'public.testnet_withdrawal_readiness_evidence', 'INSERT')
+     OR has_table_privilege('service_role', 'public.testnet_withdrawal_readiness_evidence', 'UPDATE')
+     OR has_table_privilege('service_role', 'public.testnet_withdrawal_readiness_evidence', 'DELETE')
+     OR has_table_privilege('service_role', 'public.testnet_withdrawal_readiness_evidence_audit', 'SELECT')
+     OR has_table_privilege('service_role', 'public.testnet_withdrawal_readiness_evidence_audit', 'INSERT')
+     OR has_table_privilege('service_role', 'public.testnet_withdrawal_readiness_evidence_audit', 'UPDATE')
+     OR has_table_privilege('service_role', 'public.testnet_withdrawal_readiness_evidence_audit', 'DELETE')
+     OR has_function_privilege('anon', 'public.get_testnet_withdrawal_readiness_evidence()', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.get_testnet_withdrawal_readiness_evidence()', 'EXECUTE')
+     OR has_function_privilege('anon', 'public.record_testnet_withdrawal_readiness_evidence(uuid,text,text,text,text,text,text,text)', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.record_testnet_withdrawal_readiness_evidence(uuid,text,text,text,text,text,text,text)', 'EXECUTE')
+     OR has_function_privilege('anon', 'public.assert_testnet_withdrawal_readiness_evidence()', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.assert_testnet_withdrawal_readiness_evidence()', 'EXECUTE')
+     OR NOT has_function_privilege('service_role', 'public.get_testnet_withdrawal_readiness_evidence()', 'EXECUTE')
+     OR NOT has_function_privilege('service_role', 'public.record_testnet_withdrawal_readiness_evidence(uuid,text,text,text,text,text,text,text)', 'EXECUTE')
+     OR NOT has_function_privilege('service_role', 'public.assert_testnet_withdrawal_readiness_evidence()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'POSTCHECK_FAILED: evidence tables or narrow service RPC privileges are not correctly restricted';
+  END IF;
+END;
+$postflight$;
+
+COMMIT;
