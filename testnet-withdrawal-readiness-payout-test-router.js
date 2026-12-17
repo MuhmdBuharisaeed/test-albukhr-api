@@ -26,7 +26,7 @@ function createTestnetWithdrawalReadinessPayoutTestRouter({
   const PI_API_CONFIGURED = Boolean(clean(piApiKey));
   const PAYOUT_WALLET_CONFIGURED = payoutWalletConfigured === true;
   const HORIZON_URL = 'https://api.testnet.minepi.com'; // Fixed Testnet Horizon; never accept a Mainnet override.
-  const horizon = new StellarSdk.Server(HORIZON_URL);
+  const horizon = new StellarSdk.Horizon.Server(HORIZON_URL);
   const AMOUNT = 5.0000000;
   const EXPECTED_FEE = 0.0100000;
   const FEE_ACTION = 'outflow_fee';
