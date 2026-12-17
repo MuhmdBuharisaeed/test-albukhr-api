@@ -2,12 +2,12 @@
 
 const express = require('express');
 const crypto = require('crypto');
+const createTestnetWithdrawalReadinessPayoutTestRouter = require('./testnet-withdrawal-readiness-payout-test-router');
 
 /*
- * ALBUKHR TESTNET WITHDRAWAL READINESS EVIDENCE ROUTER v1
- * Additive router. Mount under /staking after the existing global-control router.
- * All database writes are delegated to narrow service_role-only PostgreSQL RPCs.
- * No Mainnet URL, table, or network is accepted by this module.
+ * ALBUKHR TESTNET WITHDRAWAL READINESS EVIDENCE ROUTER v1.1
+ * Mounted beneath the existing /staking Super Admin global-control router.
+ * Mainnet and ordinary investor withdrawal paths are not changed.
  */
 function createTestnetWithdrawalReadinessEvidenceRouter({
   supabase,
@@ -24,13 +24,8 @@ function createTestnetWithdrawalReadinessEvidenceRouter({
   const PAYOUT_WALLET_CONFIGURED = payoutWalletConfigured === true;
   const EVIDENCE_KEYS = ['u2a_fee_payment', 'a2u_payout', 'reconciliation'];
 
-  function clean(value) {
-    return String(value == null ? '' : value).trim();
-  }
-
-  function hashToken(token) {
-    return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
-  }
+  function clean(value) { return String(value == null ? '' : value).trim(); }
+  function hashToken(token) { return crypto.createHash('sha256').update(token, 'utf8').digest('hex'); }
 
   function sendError(res, error) {
     const code = clean(error && error.message) || 'WITHDRAWAL_READINESS_REQUEST_FAILED';
@@ -84,74 +79,57 @@ function createTestnetWithdrawalReadinessEvidenceRouter({
   async function getSuperAdmin(req) {
     const token = clean(req.get('x-testnet-admin-session'));
     if (!token) throw new Error('TESTNET_ADMIN_SESSION_REQUIRED');
-
     const { data, error } = await supabase
       .from('testnet_admin_sessions')
       .select('id,admin_user_id,email,roles,network,expires_at,revoked_at')
       .eq('session_hash', hashToken(token))
       .eq('network', NETWORK)
       .maybeSingle();
-
     if (error) throw new Error('TESTNET_ADMIN_SESSION_LOOKUP_FAILED');
     if (!data) throw new Error('TESTNET_ADMIN_SESSION_INVALID');
     if (data.revoked_at) throw new Error('TESTNET_ADMIN_SESSION_REVOKED');
-    if (!data.expires_at || new Date(data.expires_at).getTime() <= Date.now()) {
-      throw new Error('TESTNET_ADMIN_SESSION_EXPIRED');
-    }
-
+    if (!data.expires_at || new Date(data.expires_at).getTime() <= Date.now()) throw new Error('TESTNET_ADMIN_SESSION_EXPIRED');
     const roles = Array.isArray(data.roles) ? data.roles.map(clean) : [];
-    if (!roles.includes('super_admin')) {
-      throw new Error('GLOBAL_TRANSACTION_CONTROL_SUPER_ADMIN_REQUIRED');
-    }
-    return { ...data, roles };
+    if (!roles.includes('super_admin')) throw new Error('GLOBAL_TRANSACTION_CONTROL_SUPER_ADMIN_REQUIRED');
+    return Object.assign({}, data, { roles });
   }
 
   function isCertified(item) {
-    return Boolean(item &&
-      item.status === 'verified' &&
-      item.environment === NETWORK &&
-      item.test_result === 'passed' &&
-      clean(item.test_run_reference).length >= 8 &&
+    return Boolean(item && item.status === 'verified' && item.environment === NETWORK &&
+      item.test_result === 'passed' && clean(item.test_run_reference).length >= 8 &&
       /^[0-9a-f]{40}$/i.test(clean(item.frontend_commit_sha)) &&
       /^[0-9a-f]{40}$/i.test(clean(item.api_commit_sha)) &&
       clean(item.testnet_transaction_reference).length >= 8 &&
       clean(item.evidence_reference).length >= 8 &&
       /^[0-9a-f]{64}$/i.test(clean(item.evidence_sha256)) &&
-      Boolean(item.verified_by_admin_session_id) &&
-      Boolean(item.verified_at));
+      Boolean(item.verified_by_admin_session_id) && Boolean(item.verified_at));
   }
 
   async function readStatus() {
     const [policyResult, evidenceResult, feeAssessmentProbe, feeLedgerProbe] = await Promise.all([
       supabase.from('testnet_global_treasury_policy')
         .select('singleton_id,network,active,withdrawal_enabled,treasury_wallet,minimum_project_liquidity,fee_tier_size,fee_per_tier,sub_tier_fee_free_count,sub_tier_fee_after_quota,minimum_staker_withdrawal,business_day_timezone')
-        .eq('singleton_id', 1)
-        .eq('network', NETWORK)
-        .maybeSingle(),
+        .eq('singleton_id', 1).eq('network', NETWORK).maybeSingle(),
       supabase.rpc('get_testnet_withdrawal_readiness_evidence'),
       supabase.from('testnet_outflow_fee_assessments').select('id').limit(1),
       supabase.from('testnet_platform_fee_ledger').select('id').limit(1)
     ]);
-
-    if (policyResult.error || !policyResult.data || evidenceResult.error || !evidenceResult.data ||
-        feeAssessmentProbe.error || feeLedgerProbe.error) {
+    if (policyResult.error || !policyResult.data || evidenceResult.error || !evidenceResult.data || feeAssessmentProbe.error || feeLedgerProbe.error) {
       throw new Error('WITHDRAWAL_READINESS_STATUS_READ_FAILED');
     }
-
     const payload = evidenceResult.data;
     if (payload.network !== NETWORK || payload.success !== true || !Array.isArray(payload.evidence)) {
       throw new Error('WITHDRAWAL_READINESS_STATUS_READ_FAILED');
     }
-
     const evidenceByKey = new Map(payload.evidence.map((item) => [clean(item.evidence_key), item]));
+    const labels = {
+      u2a_fee_payment: 'U2A fee payment',
+      a2u_payout: 'A2U payout',
+      reconciliation: 'Payout reconciliation'
+    };
     const checks = EVIDENCE_KEYS.map((key) => {
       const item = evidenceByKey.get(key);
       const ready = isCertified(item);
-      const labels = {
-        u2a_fee_payment: 'U2A fee payment',
-        a2u_payout: 'A2U payout',
-        reconciliation: 'Payout reconciliation'
-      };
       return {
         key,
         label: labels[key],
@@ -167,62 +145,25 @@ function createTestnetWithdrawalReadinessEvidenceRouter({
         } : null
       };
     });
-
     const evidenceReady = checks.every((item) => item.ready);
     const policy = policyResult.data;
     const treasuryActive = policy.active === true;
     const walletMatches = Boolean(clean(policy.treasury_wallet) && APP_WALLET && clean(policy.treasury_wallet) === APP_WALLET);
-    const feeConfigReady =
-      Number(policy.minimum_project_liquidity) >= 100 &&
-      Number(policy.fee_tier_size) > 0 &&
-      Number(policy.fee_per_tier) >= 0 &&
-      Number.isInteger(Number(policy.sub_tier_fee_free_count)) &&
-      Number(policy.sub_tier_fee_free_count) >= 0 &&
-      Number(policy.sub_tier_fee_after_quota) >= 0 &&
-      Number(policy.minimum_staker_withdrawal) > 0 &&
+    const feeConfigReady = Number(policy.minimum_project_liquidity) >= 100 &&
+      Number(policy.fee_tier_size) > 0 && Number(policy.fee_per_tier) >= 0 &&
+      Number.isInteger(Number(policy.sub_tier_fee_free_count)) && Number(policy.sub_tier_fee_free_count) >= 0 &&
+      Number(policy.sub_tier_fee_after_quota) >= 0 && Number(policy.minimum_staker_withdrawal) > 0 &&
       clean(policy.business_day_timezone) === 'Africa/Lagos';
-    const feeTablesReady = true; // Both probes above succeeded; any query error fails the status read.
     const baseChecks = [
-      {
-        key: 'treasury_active',
-        label: 'Global Treasury is active',
-        ready: treasuryActive,
-        detail: treasuryActive ? 'Global Treasury is active.' : 'Activate Global Treasury first.'
-      },
-      {
-        key: 'pi_api',
-        label: 'Pi Testnet API and app wallet',
-        ready: PI_API_CONFIGURED && Boolean(APP_WALLET),
-        detail: PI_API_CONFIGURED && APP_WALLET ? 'Testnet API and app wallet are configured.' : 'PI_API_KEY or PI_TESTNET_APP_WALLET is missing.'
-      },
-      {
-        key: 'payout_wallet',
-        label: 'Testnet payout wallet is configured and validated',
-        ready: PAYOUT_WALLET_CONFIGURED,
-        detail: PAYOUT_WALLET_CONFIGURED ? 'The backend validated the Testnet payout keypair.' : 'Payout keypair is missing, invalid, or does not match the configured Testnet app wallet.'
-      },
-      {
-        key: 'wallet_match',
-        label: 'Treasury wallet matches Testnet app wallet',
-        ready: walletMatches,
-        detail: walletMatches ? 'The configured wallet matches.' : 'The wallet is missing or does not match.'
-      },
-      {
-        key: 'fee_config',
-        label: 'Global liquidity and fee configuration',
-        ready: feeConfigReady,
-        detail: feeConfigReady ? 'Global liquidity, fee schedule and Lagos business-day settings are populated.' : 'One or more fee/liquidity settings are incomplete.'
-      },
-      {
-        key: 'fee_tables',
-        label: 'Outflow fee assessment and ledger tables',
-        ready: feeTablesReady,
-        detail: 'Both Testnet fee tables are accessible.'
-      }
+      { key: 'treasury_active', label: 'Global Treasury is active', ready: treasuryActive, detail: treasuryActive ? 'Global Treasury is active.' : 'Activate Global Treasury first.' },
+      { key: 'pi_api', label: 'Pi Testnet API and app wallet', ready: PI_API_CONFIGURED && Boolean(APP_WALLET), detail: PI_API_CONFIGURED && APP_WALLET ? 'Testnet API and app wallet are configured.' : 'PI_API_KEY or PI_TESTNET_APP_WALLET is missing.' },
+      { key: 'payout_wallet', label: 'Testnet payout wallet is configured and validated', ready: PAYOUT_WALLET_CONFIGURED, detail: PAYOUT_WALLET_CONFIGURED ? 'The backend validated the Testnet payout keypair.' : 'Payout keypair is missing, invalid, or does not match the configured Testnet app wallet.' },
+      { key: 'wallet_match', label: 'Treasury wallet matches Testnet app wallet', ready: walletMatches, detail: walletMatches ? 'The configured wallet matches.' : 'The wallet is missing or does not match.' },
+      { key: 'fee_config', label: 'Global liquidity and fee configuration', ready: feeConfigReady, detail: feeConfigReady ? 'Global liquidity, fee schedule and Lagos business-day settings are populated.' : 'One or more fee/liquidity settings are incomplete.' },
+      { key: 'fee_tables', label: 'Outflow fee assessment and ledger tables', ready: true, detail: 'Both Testnet fee tables are accessible.' }
     ];
     const enabled = policy.withdrawal_enabled === true;
     const ready = evidenceReady && baseChecks.every((item) => item.ready);
-
     return {
       success: true,
       network: NETWORK,
@@ -236,8 +177,7 @@ function createTestnetWithdrawalReadinessEvidenceRouter({
         evidence: EVIDENCE_KEYS.map((key) => {
           const item = evidenceByKey.get(key);
           return item ? {
-            evidence_key: key,
-            status: item.status,
+            evidence_key: key, status: item.status,
             test_run_reference: item.test_run_reference || null,
             frontend_commit_sha: item.frontend_commit_sha || null,
             api_commit_sha: item.api_commit_sha || null,
@@ -252,13 +192,8 @@ function createTestnetWithdrawalReadinessEvidenceRouter({
   }
 
   router.post('/admin/withdrawal-readiness/status', async (req, res) => {
-    try {
-      await getSuperAdmin(req);
-      return res.json(await readStatus());
-    } catch (error) {
-      console.error('[TESTNET WITHDRAWAL READINESS STATUS]', clean(error && error.message));
-      return sendError(res, error);
-    }
+    try { await getSuperAdmin(req); return res.json(await readStatus()); }
+    catch (error) { console.error('[TESTNET WITHDRAWAL READINESS STATUS]', clean(error && error.message)); return sendError(res, error); }
   });
 
   router.post('/admin/withdrawal-readiness/certify', async (req, res) => {
@@ -272,14 +207,12 @@ function createTestnetWithdrawalReadinessEvidenceRouter({
       const transactionReference = clean(body.testnetTransactionReference);
       const evidenceReference = clean(body.evidenceReference);
       const evidenceSha256 = clean(body.evidenceSha256).toLowerCase();
-
       if (!EVIDENCE_KEYS.includes(evidenceKey)) throw new Error('WITHDRAWAL_READINESS_FIELDS_REQUIRED');
       if (testRunReference.length < 8 || !/^[0-9a-f]{40}$/.test(frontendCommitSha) ||
           !/^[0-9a-f]{40}$/.test(apiCommitSha) || transactionReference.length < 8 ||
           evidenceReference.length < 8 || !/^[0-9a-f]{64}$/.test(evidenceSha256)) {
         throw new Error('WITHDRAWAL_READINESS_EVIDENCE_FIELDS_INCOMPLETE');
       }
-
       const { data, error } = await supabase.rpc('record_testnet_withdrawal_readiness_evidence', {
         p_admin_session_id: admin.id,
         p_evidence_key: evidenceKey,
@@ -295,16 +228,15 @@ function createTestnetWithdrawalReadinessEvidenceRouter({
         const known = [
           'WITHDRAWAL_EVIDENCE_VERIFIER_NOT_ACTIVE_TESTNET_SUPER_ADMIN',
           'WITHDRAWAL_READINESS_EVIDENCE_FIELDS_INCOMPLETE',
-          'GLOBAL_WITHDRAWALS_MUST_BE_PAUSED_BEFORE_EVIDENCE_CHANGE'
+          'GLOBAL_WITHDRAWALS_MUST_BE_PAUSED_BEFORE_EVIDENCE_CHANGE',
+          'READINESS_EVIDENCE_REQUIRES_RECONCILED_TEST_RUN',
+          'READINESS_EVIDENCE_FEE_TXID_MISMATCH',
+          'READINESS_EVIDENCE_PAYOUT_TXID_MISMATCH'
         ];
         throw new Error(known.find((code) => message.includes(code)) || 'WITHDRAWAL_READINESS_RPC_FAILED');
       }
-
       return res.json({ success: true, network: NETWORK, result: data, status: await readStatus() });
-    } catch (error) {
-      console.error('[TESTNET WITHDRAWAL READINESS CERTIFY]', clean(error && error.message));
-      return sendError(res, error);
-    }
+    } catch (error) { console.error('[TESTNET WITHDRAWAL READINESS CERTIFY]', clean(error && error.message)); return sendError(res, error); }
   });
 
   router.post('/admin/withdrawal-readiness/enablement', async (req, res) => {
@@ -314,10 +246,8 @@ function createTestnetWithdrawalReadinessEvidenceRouter({
       const reason = clean(req.body && req.body.reason);
       if (typeof enabled !== 'boolean') throw new Error('WITHDRAWAL_READINESS_FIELDS_REQUIRED');
       if (reason.length < 10 || reason.length > 500) throw new Error('WITHDRAWAL_READINESS_REASON_REQUIRED');
-
       const status = await readStatus();
       if (enabled && !status.withdrawals.ready) throw new Error('GLOBAL_WITHDRAWAL_READINESS_EVIDENCE_INCOMPLETE');
-
       const { data, error } = await supabase.rpc('set_testnet_global_transaction_control', {
         p_admin_session_id: admin.id,
         p_control: 'withdrawals',
@@ -331,21 +261,24 @@ function createTestnetWithdrawalReadinessEvidenceRouter({
         const message = clean(error && error.message);
         const known = [
           'GLOBAL_WITHDRAWAL_READINESS_EVIDENCE_INCOMPLETE',
-          'GLOBAL_TREASURY_NOT_READY',
-          'GLOBAL_TREASURY_CONFIGURATION_INCOMPLETE',
-          'GLOBAL_TREASURY_WALLET_MISMATCH',
-          'GLOBAL_TREASURY_PAYMENT_RAILS_NOT_READY',
+          'GLOBAL_TREASURY_NOT_READY', 'GLOBAL_TREASURY_CONFIGURATION_INCOMPLETE',
+          'GLOBAL_TREASURY_WALLET_MISMATCH', 'GLOBAL_TREASURY_PAYMENT_RAILS_NOT_READY',
           'GLOBAL_TREASURY_PAYOUT_WALLET_NOT_READY'
         ];
         throw new Error(known.find((code) => message.includes(code)) || 'WITHDRAWAL_READINESS_RPC_FAILED');
       }
-
       return res.json({ success: true, network: NETWORK, result: data, status: await readStatus() });
-    } catch (error) {
-      console.error('[TESTNET WITHDRAWAL READINESS ENABLEMENT]', clean(error && error.message));
-      return sendError(res, error);
-    }
+    } catch (error) { console.error('[TESTNET WITHDRAWAL READINESS ENABLEMENT]', clean(error && error.message)); return sendError(res, error); }
   });
+
+  // One-time Super Admin-only controlled Testnet path. It does not enable
+  // investor withdrawals and refuses to run when withdrawal_enabled is TRUE.
+  router.use(createTestnetWithdrawalReadinessPayoutTestRouter({
+    supabase,
+    piApiKey,
+    piTestnetAppWallet: APP_WALLET,
+    payoutWalletConfigured: PAYOUT_WALLET_CONFIGURED
+  }));
 
   return router;
 }
