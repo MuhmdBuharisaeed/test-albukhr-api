@@ -7,8 +7,9 @@ const StellarSdk = require('stellar-sdk');
 
 /*
  * ALBUKHR Testnet — one-time Super Admin controlled withdrawal-readiness test.
- * This is NOT an investor withdrawal route. It only exercises the U2A fee,
- * Stellar SDK A2U payout and deterministic Horizon reconciliation while the
+ * This is NOT an investor withdrawal route. It exercises the Pi SDK fee
+ * payment and a direct Stellar SDK Testnet payout with deterministic Horizon
+ * reconciliation. The payout is not a Pi Platform A2U operation, and the
  * ordinary withdrawal_enabled switch remains FALSE.
  */
 function createTestnetWithdrawalReadinessPayoutTestRouter({
@@ -196,14 +197,43 @@ function createTestnetWithdrawalReadinessPayoutTestRouter({
   async function requireAdminPiIdentity(req) {
     const admin = await getSuperAdmin(req);
     const piUser = await getPiUser(bearer(req));
-    const { data: user, error } = await supabase
+    const sandboxPiUid = clean(piUser.uid);
+    const selectedUserFields = 'id,pi_uid,testnet_pi_uid,network,wallet_address';
+
+    // Pi Browser sandbox authentication returns the Testnet/Sandbox UID.
+    // ALBUKHR stores that UID in users.testnet_pi_uid while users.pi_uid
+    // remains the canonical ALBUKHR identity. Resolve the linked Testnet
+    // identity first; never compare the two identities as if they were equal.
+    let identityResult = await supabase
       .from('users')
-      .select('id,pi_uid,network,wallet_address')
-      .eq('pi_uid', clean(piUser.uid))
+      .select(selectedUserFields)
+      .eq('testnet_pi_uid', sandboxPiUid)
       .eq('network', NETWORK)
       .maybeSingle();
-    if (error) throw new Error('READINESS_TEST_RUN_READ_FAILED');
+
+    if (identityResult.error) throw new Error('READINESS_TEST_RUN_READ_FAILED');
+
+    // Backward compatibility is limited to Testnet rows that have no linked
+    // Sandbox UID. Do not fall back to pi_uid when a different testnet_pi_uid
+    // is already present on the row.
+    if (!identityResult.data) {
+      identityResult = await supabase
+        .from('users')
+        .select(selectedUserFields)
+        .eq('pi_uid', sandboxPiUid)
+        .is('testnet_pi_uid', null)
+        .eq('network', NETWORK)
+        .maybeSingle();
+
+      if (identityResult.error) throw new Error('READINESS_TEST_RUN_READ_FAILED');
+    }
+
+    const user = identityResult.data;
     if (!user) throw new Error('PI_USER_NOT_REGISTERED_FOR_TESTNET');
+    if (user.network !== NETWORK) throw new Error('PI_USER_NOT_REGISTERED_FOR_TESTNET');
+    if (clean(user.testnet_pi_uid) && clean(user.testnet_pi_uid) !== sandboxPiUid) {
+      throw new Error('PI_USER_SESSION_MISMATCH');
+    }
     return { admin, piUser, user };
   }
 
