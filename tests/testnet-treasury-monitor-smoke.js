@@ -1,7 +1,6 @@
-
 'use strict';
 
-// ALBUKHR TREASURY — static read-only contract test.
+// ALBUKHR TREASURY — static read-only contract and schema-alignment test.
 // No network requests and no database writes.
 
 const assert = require('node:assert/strict');
@@ -26,6 +25,25 @@ assert.match(router, /router\.get\("\/transactions"/);
 assert.match(router, /x-testnet-admin-session/);
 assert.match(router, /\.from\("testnet_admin_sessions"\)/);
 assert.match(router, /\.eq\("network", NETWORK\)/);
+
+// Supabase schema alignment: project_liquidity_payments has project_id,
+// not project_code. Keep the transaction reference reconciliation query
+// aligned with the live Testnet database schema.
+assert.match(
+  router,
+  /query\("project_liquidity_payments",\s*"id,project_id,amount,pi_status,verification_status,verification_reference"/
+);
+assert.match(router, /project_id:\s*row\.project_id\s*\|\|\s*null/);
+assert.doesNotMatch(
+  router,
+  /query\("project_liquidity_payments",\s*"[^"\n]*project_code/
+);
+
+// Other payment sources retain their existing project_code mapping.
+assert.match(
+  router,
+  /query\("testnet_stake_payments",\s*"id,project_code,amount,pi_status,verification_status,txid"/
+);
 
 // Pi Testnet Horizon integration.
 assert.match(router, /horizonServer\.loadAccount\(wallet\)/);
@@ -67,6 +85,7 @@ console.log(JSON.stringify({
   testnet_scope: true,
   horizon_integration: true,
   server_mount: true,
+  project_liquidity_schema_alignment: true,
   read_only_contract: true,
   wallet_signing: false,
   database_writes: false,
