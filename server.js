@@ -215,6 +215,23 @@ app.use(
 );
 
 /* ============================================================
+   ALBUKHR TREASURY
+   ------------------------------------------------------------
+   TESTNET ONLY.
+   Read-only wallet balance and transaction monitoring.
+   No payments, transfers, wallet signing or database writes.
+   ============================================================ */
+
+app.use(
+  "/admin/treasury",
+  createTestnetTreasuryMonitorRouter({
+    supabase,
+    horizonServer: server,
+    treasuryWallet: CONFIGURED_TESTNET_APP_WALLET
+  })
+);
+
+/* ============================================================
    UTILITIES
    ============================================================ */
 
