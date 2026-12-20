@@ -250,10 +250,10 @@ function createTestnetTreasuryMonitorRouter({ supabase, horizonServer, treasuryW
 
     await Promise.all([
       query("project_liquidity_payments",
-        "id,project_code,amount,pi_status,verification_status,verification_reference",
+        "id,project_id,amount,pi_status,verification_status,verification_reference",
         "verification_reference", (row) => add(row.verification_reference, {
           type: "project_liquidity", label: "Project Liquidity", id: row.id,
-          project_code: row.project_code || null, amount: numeric(row.amount),
+          project_id: row.project_id || null, amount: numeric(row.amount),
           status: row.pi_status || null, verification_status: row.verification_status || null
         })),
       query("testnet_stake_payments",
