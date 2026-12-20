@@ -17,6 +17,10 @@ const createTestnetGlobalTransactionControlRouter =
 const createTestnetOutflowFeeRouter =
   require("./testnet-outflow-fee-router");
 
+// ALBUKHR TREASURY — Testnet read-only wallet monitoring.
+const createTestnetTreasuryMonitorRouter =
+  require("./testnet-treasury-monitor-router");
+
 const app = express();
 
 const PORT = Number(process.env.PORT || 8080);
